@@ -1,0 +1,136 @@
+# R1999 Code Bot
+
+[繁體中文](README_TW.md)
+
+R1999 Code Bot watches public Reverse: 1999 redemption-code sources, extracts likely codes, deduplicates them in SQLite, and publishes new-code messages to Bluesky. It is built for long-running automated operation, but it can also run in dry-run mode for local verification.
+
+If you only want regular code notifications, you do not need to host this bot. Follow the long-running Bluesky account instead: https://bsky.app/profile/r1999-code-kanban.bsky.social
+
+## How it works
+
+```text
+public sources
+  ├─ Nitter RSS: GL / JP active source
+  ├─ Facebook FetchRSS: TW active source
+  ├─ Bahamut fixed redemption-code thread: TW / JP / GL fallback
+  ├─ Wikiru JP redemption-code page: JP supplement
+  └─ Fandom Promotional Code page: GL supplement
+        ↓
+normalization → coarse filtering → deterministic parsers / optional LLM extraction
+        ↓
+SQLite deduplication and resume state
+        ↓
+Bluesky formatter and publisher
+```
+
+Source health is source-aware. A Wikiru or Fandom outage is recorded as supplemental-source health, not as an official server failure. A server is considered failed only when both its active source and the relevant Bahamut fallback path are unavailable.
+
+## Quick start
+
+Requirements: Python 3.12+, SQLite through Python `sqlite3`, and the packages in `requirements.txt`.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+cp .env.example .env
+python -m pytest -q
+PUBLISH_DRY_RUN=true python main.py
+```
+
+The app reads process environment variables. It does not automatically load `.env`; load it with your shell, process manager, Docker, or another supervisor before starting Python.
+
+## Configuration
+
+All deployment-specific values belong in environment variables. Do not commit local `.env` files, databases, logs, or real credentials.
+
+Common settings:
+
+| Variable | Purpose |
+| --- | --- |
+| `DB_PATH` | SQLite database path; default is `data/r1999_codes.db`. |
+| `NITTER_PRIMARY_BASE_URL` / `NITTER_FALLBACK_BASE_URLS` | Nitter RSS base URLs for GL / JP collection. |
+| `FACEBOOK_FETCHRSS_FEED_URL` | FetchRSS feed URL for the TW Facebook source. |
+| `BAHAMUT_THREAD_URL` | Fixed Bahamut redemption-code thread URL. |
+| `WIKIRU_PAGE_URL` | JP Wikiru redemption-code page. |
+| `FANDOM_GL_PAGE_URL` / `FANDOM_GL_API_URL` | GL Fandom page / MediaWiki API source. |
+| `LLM_PRIMARY_*` / `LLM_FALLBACK_*` | Optional OpenAI-compatible extraction models. |
+| `PUBLISH_DRY_RUN` | Keep `true` until live posting is intentionally enabled. |
+| `BLUESKY_HANDLE` / `BLUESKY_APP_PASSWORD` | Required only for live Bluesky publishing. |
+| `CYCLE_INTERVAL_HOURS` | Scheduler interval; default is 6 hours. |
+
+For live posting, set `PUBLISH_DRY_RUN=false` only after the database, logs, and formatted output have been checked.
+
+## Useful commands
+
+Run one scheduled bot process in dry-run mode:
+
+```bash
+PUBLISH_DRY_RUN=true python main.py
+```
+
+Run the offline fixture smoke test without network, LLM, or live publishing:
+
+```bash
+PUBLISH_DRY_RUN=true \
+DB_PATH=$(mktemp -t r1999_pipeline.XXXXXX.sqlite3) \
+python scripts/run_pipeline_once.py \
+  --fixture tests/fixtures/real/normalized_posts_20260531.json
+```
+
+Check formatter output:
+
+```bash
+python scripts/health_check_formatter.py --server TW --verbose
+python scripts/health_check_formatter.py --server TW --json
+```
+
+Run the test suite:
+
+```bash
+python -m pytest -q
+```
+
+## Docker
+
+```bash
+docker build -t r1999-code-bot .
+mkdir -p ./data
+docker run --rm \
+  --env-file .env \
+  -e DB_PATH=/app/data/r1999_codes.db \
+  -v "$(pwd)/data:/app/data" \
+  r1999-code-bot
+```
+
+Keep `PUBLISH_DRY_RUN=true` for first-run validation. Use a persistent mounted data directory for the SQLite database.
+
+## Repository map
+
+| Path | Purpose |
+| --- | --- |
+| `main.py`, `main_policy.py` | Scheduler, pipeline orchestration, health and checkpoint policy. |
+| `collectors/` | Nitter, Facebook, Bahamut, Wikiru, Fandom collectors and deterministic parsers. |
+| `filters/` | Multilingual coarse-filter signals. |
+| `llm/` | Optional OpenAI-compatible fine-filter extraction and batching. |
+| `publisher/` | Bluesky formatting and publishing. |
+| `storage/` | SQLite schema and database access. |
+| `scripts/` | Fixture capture, offline smoke tests, diagnostics, and cleanup helpers. |
+| `tests/` | Unit, regression, fixture, and integration tests. |
+| `docs/` | Deployment notes, specs, and audit records. |
+
+## Security and privacy
+
+- Keep `.env`, local databases, logs, caches, generated support bundles, and real credentials out of git.
+- Use Bluesky App Passwords for live publishing; do not store the account password.
+- Treat FetchRSS feed URLs, LLM endpoints, model names, API keys, and Bluesky credentials as deployment-specific values.
+- `.env.example` must stay placeholder-only and safe to publish.
+
+## Acknowledgments
+
+Thanks to the public Bahamut thread maintainers, wiki contributors, and the Nitter project for public source availability that makes cross-source validation possible.
+
+## License
+
+MIT. See `LICENSE`.
