@@ -90,8 +90,15 @@ _STATUS_HEADER_TOKENS = ("status", "state", "availability")
 _ACTIVE_STATUS_RE = re.compile(r"^\s*(active|current|new|valid|redeemable)\s*$", re.IGNORECASE)
 _EXPIRED_STATUS_RE = re.compile(r"^\s*(expired|inactive|past|invalid|unavailable)\s*$", re.IGNORECASE)
 
-# Strong code signal: uppercase ASCII letters + digits + dots + dashes.
-_CODE_ALNUM_RE = re.compile(r"^[A-Z0-9][A-Z0-9.\-_]{3,29}$")
+# Strong code signal: ASCII letters (any case) + digits + dots + dashes.
+# Per ``t_e99d6284`` body item 6 the live ``reverse-1999.fandom.com``
+# H3 "Current" subsection contains mixed-case codes
+# (``AtomicHeartCollab0723``, ``OpenSesame``, ``FreshStart``). The
+# previous uppercase-only regex silently dropped those rows so the
+# parser emitted a non-empty but incomplete active set. Accept both
+# uppercase and mixed-case ASCII codes (digits + dots + dashes still
+# allowed in either case).
+_CODE_ALNUM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-_]{3,29}$")
 _HAS_CJK_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")
 
 # No-expiry / expiry formats

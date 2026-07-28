@@ -54,8 +54,37 @@ CREATE TABLE IF NOT EXISTS extracted_codes (
     publish_suppressed_reason TEXT NULL
 );
 
--- Unique index for code-level dedup: same code + server only once
-CREATE UNIQUE INDEX IF NOT EXISTS idx_code_server ON extracted_codes(code, server);
+-- Unique index for code-level dedup: same code + server only once.
+-- t_a212d9d6 Fix #3: COLLATE NOCASE so case variants (``UP9VYKDG`` vs
+-- ``up9vykdg``) collapse to the same canonical identity at the SQLite
+-- layer. Without this the index is BINARY (case-sensitive) and two case
+-- variants produce two rows AND two publication cycles. The
+-- reconciler-side ``normalize_code`` / ``normalize_server`` already
+-- collapses them before insert; the index enforces the same invariant
+-- defensively.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_code_server ON extracted_codes(code COLLATE NOCASE, server COLLATE NOCASE);
+
+-- ── extracted_code_provenance (t_a212d9d6 Fix #4) ─────────────────────────
+-- Durable multi-source provenance for canonical ``extracted_codes`` rows.
+-- The canonical row holds the HIGHEST-authority observation (e.g. official
+-- Facebook for UP9VYKDG with expiry 2026/7/19 23:59); lower-authority
+-- observations (e.g. Pocket Tactics confirming the same code) do NOT
+-- overwrite the canonical row, but DO record their existence here so a
+-- later cycle or audit can see "this code was independently observed by
+-- N sources". One row per ``(extracted_codes.id, post_id)`` — multiple
+-- observations of the same code from the same post collapse to one
+-- provenance row (UNIQUE constraint).
+CREATE TABLE IF NOT EXISTS extracted_code_provenance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code_id INTEGER NOT NULL REFERENCES extracted_codes(id),
+    source_authority TEXT NOT NULL,            -- 'official' / 'public_wiki' / 'attributable_guide' / 'bahamut'
+    post_id TEXT NOT NULL,                     -- raw_posts.id of the observing source
+    post_url TEXT,                             -- raw_posts.url (denormalised for read convenience)
+    observed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(code_id, post_id)
+);
+CREATE INDEX IF NOT EXISTS idx_provenance_code_id ON extracted_code_provenance(code_id);
+CREATE INDEX IF NOT EXISTS idx_provenance_authority ON extracted_code_provenance(source_authority);
 CREATE INDEX IF NOT EXISTS idx_raw_posts_server_created ON raw_posts(server, created_at);
 CREATE INDEX IF NOT EXISTS idx_extracted_published ON extracted_codes(published, extracted_at);
 

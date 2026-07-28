@@ -1,0 +1,62 @@
+# ── Python build / cache artifacts ────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.so
+.Python
+
+# ── Test / type-check / lint caches ───────────────────────────────────────────
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyright_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.cache/
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+.python-version
+
+# ── Local configuration and secrets ──────────────────────────────────────────
+# Real .env files (and any variants) must NEVER be committed. The example
+# file is un-ignored explicitly so deployers can see the placeholder list.
+.env
+.env.*
+!.env.example
+
+# ── Runtime data (SQLite, FetchRSS cache, fetched dumps) ─────────────────────
+/data/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+
+# ── Logs / temporary files / backups ─────────────────────────────────────────
+*.log
+*.log.*
+*.tmp
+tmp/
+*.bak
+*.backup
+*.old
+backups/
+
+# ── Editor / OS swap and metadata ────────────────────────────────────────────
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace

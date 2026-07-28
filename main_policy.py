@@ -61,6 +61,12 @@ TAG_BAHAMUT_SOURCE_UNAVAILABLE = "bahamut_source_unavailable"
 # 仍可從 Nitter / Bahamut 取到碼。
 TAG_WIKIRU_SOURCE_UNAVAILABLE = "wikiru_source_unavailable"
 TAG_FANDOM_SOURCE_UNAVAILABLE = "fandom_source_unavailable"
+# t_e99d6284: Pocket Tactics GL is the Bahamut-replacement
+# attributable-guide source. Same shape as Wikiru / Fandom —
+# optional supplementary source, NOT a server-upstream / fallback
+# pair. Its unavailability records ``pockettactics_source_unavailable``
+# but does NOT upgrade to server-level health fail.
+TAG_POCKETTACTICS_SOURCE_UNAVAILABLE = "pockettactics_source_unavailable"
 # 以下兩個為 fallback-aware server-level tag，只在上游 + fallback
 # 同時失效時才會出現。
 TAG_NITTER_AND_BAHAMUT_UNAVAILABLE = "nitter_and_bahamut_unavailable"
@@ -106,6 +112,11 @@ SOURCE_NAME_BAHAMUT = "bahamut"
 # t_80117418: t_89f6418c 後續 — Wikiru / Fandom 兩條補充來源。
 SOURCE_NAME_WIKIRU = "wikiru"
 SOURCE_NAME_FANDOM = "fandom"
+# t_e99d6284: Pocket Tactics GL 為 Bahamut 替代策略選定的
+# attributable guide 來源，是 6th source。Wikiru / Fandom /
+# Pocket Tactics 三條補充來源都走相同的「非 upstream+fallback
+# pair」語意 — 失效不升級為 server_health_fail。
+SOURCE_NAME_POCKETTACTICS = "pockettactics"
 
 
 # ── source health / fallback 判定 ─────────────────────────────────────────────
@@ -116,6 +127,7 @@ def compute_source_unavailable_tags(
     *,
     wikiru_ok: bool = True,
     fandom_ok: bool = True,
+    pockettactics_ok: bool = True,
 ) -> list[str]:
     """
     輸入本輪來源成功狀態，輸出 P1-C 定義的
@@ -125,7 +137,7 @@ def compute_source_unavailable_tags(
     以保證 `pipeline_runs.source_unavailable` 與 `error` 列在多個
     來源同時失效時的顯示順序不變：
 
-        [twitter, facebook, bahamut, wikiru, fandom,
+        [twitter, facebook, bahamut, wikiru, fandom, pockettactics,
          nitter_and_bahamut, facebook_and_bahamut]
 
     設計原則（審計 F2 / D1）：
@@ -139,6 +151,10 @@ def compute_source_unavailable_tags(
     不會升級為 server-level health fail，只單獨記
     `wikiru_source_unavailable` / `fandom_source_unavailable`。預設
     值為 True（健康）以保留 P3-A 既有 3-arg 呼叫點的行為等價。
+
+    t_e99d6284: 新增 Pocket Tactics keyword-only 參數。語意與
+    Wikiru / Fandom 一致 — optional 補充來源，失效不升級 server-level
+    health fail，只單獨記 `pockettactics_source_unavailable`。
     """
     tags: list[str] = []
     if not twitter_ok:
@@ -153,6 +169,9 @@ def compute_source_unavailable_tags(
         tags.append(TAG_WIKIRU_SOURCE_UNAVAILABLE)
     if not fandom_ok:
         tags.append(TAG_FANDOM_SOURCE_UNAVAILABLE)
+    # t_e99d6284: Pocket Tactics 補充來源失效，同樣只單獨記 tag。
+    if not pockettactics_ok:
+        tags.append(TAG_POCKETTACTICS_SOURCE_UNAVAILABLE)
     if not twitter_ok and not bahamut_ok:
         tags.append(TAG_NITTER_AND_BAHAMUT_UNAVAILABLE)
     if not facebook_ok and not bahamut_ok:
@@ -245,18 +264,21 @@ def decide_checkpoint_actions(
     fandom_ok: bool = True,
     wikiru_update: Any = None,
     fandom_update: Any = None,
+    pockettactics_ok: bool = True,
+    pockettactics_update: Any = None,
 ) -> list[CheckpointDecision]:
     """
     來源獨立 checkpoint 推進判定（P1-C）。
 
     以 `CodeBot._update_checkpoints` 原本的順序輸出（t_80117418 後
-    擴展為 5 條）：
+    擴展為 5 條，t_e99d6284 後擴展為 6 條）：
 
     ``[(twitter, twitter_update, should_save),
        (facebook, facebook_update, should_save),
        (bahamut, bahamut_update, should_save),
        (wikiru,  wikiru_update,  should_save),
-       (fandom,  fandom_update,  should_save)]``
+       (fandom,  fandom_update,  should_save),
+       (pockettactics, pockettactics_update, should_save)]``
 
     來源 `should_save = True` 的條件（audit F2 / D1 合約）：
 
@@ -274,6 +296,9 @@ def decide_checkpoint_actions(
     只看前 3 個 tuple 的索引）。main.py 在 Wikiru / Fandom 接好後，
     將會傳入實際的 bool 與 update；5 個 tuple 的順序固定，方便 caller
     用 SOURCE_NAME_* 對照走查。
+
+    t_e99d6284: 新增 Pocket Tactics keyword-only 參數。語意與
+    Wikiru / Fandom 一致 — 補充來源，獨立推進 checkpoint。
     """
     # 來源 `should_save` 條件：`*_ok and *_update is not None`。
     # 刻意不用 payload truthiness（`bool(*_ok and *_update)`），因為
@@ -309,5 +334,12 @@ def decide_checkpoint_actions(
             SOURCE_NAME_FANDOM,
             fandom_update,
             bool(fandom_ok and fandom_update is not None),
+        ),
+        # t_e99d6284: Pocket Tactics GL 6th source — 同樣的獨立
+        # 推進判定。
+        (
+            SOURCE_NAME_POCKETTACTICS,
+            pockettactics_update,
+            bool(pockettactics_ok and pockettactics_update is not None),
         ),
     ]

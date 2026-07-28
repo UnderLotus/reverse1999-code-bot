@@ -14,7 +14,8 @@ public sources
   ├─ Facebook FetchRSS: TW active source
   ├─ Bahamut fixed redemption-code thread: TW / JP / GL fallback
   ├─ Wikiru JP redemption-code page: JP supplement
-  └─ Fandom Promotional Code page: GL supplement
+  ├─ Fandom Promotional Code page: GL supplement
+  └─ Pocket Tactics codes page: GL attributable-guide supplement
         ↓
 normalization → coarse filtering → deterministic parsers / optional LLM extraction
         ↓
@@ -23,7 +24,7 @@ SQLite deduplication and resume state
 Bluesky formatter and publisher
 ```
 
-Source health is source-aware. A Wikiru or Fandom outage is recorded as supplemental-source health, not as an official server failure. A server is considered failed only when both its active source and the relevant Bahamut fallback path are unavailable.
+Source health is source-aware. A Wikiru, Fandom, or Pocket Tactics outage is recorded as supplemental-source health, not as an official server failure. A server is considered failed only when both its active source and the relevant Bahamut fallback path are unavailable.
 
 ## Quick start
 
@@ -52,9 +53,13 @@ Common settings:
 | `DB_PATH` | SQLite database path; default is `data/r1999_codes.db`. |
 | `NITTER_PRIMARY_BASE_URL` / `NITTER_FALLBACK_BASE_URLS` | Nitter RSS base URLs for GL / JP collection. |
 | `FACEBOOK_FETCHRSS_FEED_URL` | FetchRSS feed URL for the TW Facebook source. |
-| `BAHAMUT_THREAD_URL` | Fixed Bahamut redemption-code thread URL. |
+| `BAHAMUT_THREAD_URL` | Fixed Bahamut redemption-code thread URL (display thread only; the Jina Reader path targets the canonical Co single-floor route). |
+| `BAHAMUT_FETCH_PROVIDER` | `jina_reader` (default, raw HTML) or `desktop_html` (legacy rollback). |
+| `BAHAMUT_JINA_MAX_BODY_BYTES` | Bounded Jina response cap; bodies above the cap fail closed (default 1048576). |
+| `BAHAMUT_JINA_READER_BASE_URL` | Jina Reader base URL (default `https://r.jina.ai`). |
 | `WIKIRU_PAGE_URL` | JP Wikiru redemption-code page. |
 | `FANDOM_GL_PAGE_URL` / `FANDOM_GL_API_URL` | GL Fandom page / MediaWiki API source. |
+| `POCKETTACTICS_URL` / `ENABLE_POCKETTACTICS` | GL Pocket Tactics attributable-guide source and enable flag. |
 | `LLM_PRIMARY_*` / `LLM_FALLBACK_*` | Optional OpenAI-compatible extraction models. |
 | `PUBLISH_DRY_RUN` | Keep `true` until live posting is intentionally enabled. |
 | `BLUESKY_HANDLE` / `BLUESKY_APP_PASSWORD` | Required only for live Bluesky publishing. |
@@ -62,34 +67,21 @@ Common settings:
 
 For live posting, set `PUBLISH_DRY_RUN=false` only after the database, logs, and formatted output have been checked.
 
+## Bahamut Jina transport
+
+Bahamut is fetched credential-free through Jina Reader using the canonical `Co.php?bsn=75028&sn=13937` first-floor route. The bot validates the expected DOM identity and parses only that floor.
+
+- **Trust boundary:** Jina Reader is the upstream trust root. The bot does not verify an origin signature and cannot detect content injected inside the accepted article.
+- **Fail-closed:** Invalid DOM identity, challenge pages, transport failures, malformed checkpoint state, and responses above `BAHAMUT_JINA_MAX_BODY_BYTES` do not advance the checkpoint.
+- **Upgrade:** Keep the existing v1.2.1 database. The first successful parse absorbs the current code snapshot as a semantic baseline without publishing historical codes.
+- **Verification and rollback:** Review one dry-run checkpoint after deployment. Use `BAHAMUT_FETCH_PROVIDER=desktop_html` for degraded rollback or `ENABLE_BAHAMUT=false` to disable the source.
+
 ## Useful commands
 
 Run one scheduled bot process in dry-run mode:
 
 ```bash
 PUBLISH_DRY_RUN=true python main.py
-```
-
-Run the offline fixture smoke test without network, LLM, or live publishing:
-
-```bash
-PUBLISH_DRY_RUN=true \
-DB_PATH=$(mktemp -t r1999_pipeline.XXXXXX.sqlite3) \
-python scripts/run_pipeline_once.py \
-  --fixture tests/fixtures/real/normalized_posts_20260531.json
-```
-
-Check formatter output:
-
-```bash
-python scripts/health_check_formatter.py --server TW --verbose
-python scripts/health_check_formatter.py --server TW --json
-```
-
-Run the test suite:
-
-```bash
-python -m pytest -q
 ```
 
 ## Docker
@@ -111,14 +103,12 @@ Keep `PUBLISH_DRY_RUN=true` for first-run validation. Use a persistent mounted d
 | Path | Purpose |
 | --- | --- |
 | `main.py`, `main_policy.py` | Scheduler, pipeline orchestration, health and checkpoint policy. |
-| `collectors/` | Nitter, Facebook, Bahamut, Wikiru, Fandom collectors and deterministic parsers. |
+| `collectors/` | Nitter, Facebook, Bahamut, Wikiru, Fandom, and Pocket Tactics collectors and deterministic parsers. |
 | `filters/` | Multilingual coarse-filter signals. |
 | `llm/` | Optional OpenAI-compatible fine-filter extraction and batching. |
 | `publisher/` | Bluesky formatting and publishing. |
 | `storage/` | SQLite schema and database access. |
-| `scripts/` | Fixture capture, offline smoke tests, diagnostics, and cleanup helpers. |
-| `tests/` | Unit, regression, fixture, and integration tests. |
-| `docs/` | Deployment notes, specs, and audit records. |
+| `docs/` | Deployment notes. |
 
 ## Security and privacy
 
@@ -129,7 +119,7 @@ Keep `PUBLISH_DRY_RUN=true` for first-run validation. Use a persistent mounted d
 
 ## Acknowledgments
 
-Thanks to the public Bahamut thread maintainers, wiki contributors, and the Nitter project for public source availability that makes cross-source validation possible.
+Thanks to the public Bahamut thread maintainers, wiki contributors, Pocket Tactics, and the Nitter project for public source availability that makes cross-source validation possible.
 
 ## License
 

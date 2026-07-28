@@ -23,6 +23,36 @@ from collectors.facebook_collector import FacebookCollector
 # 升級為 server-level health fail（兩者非 upstream+fallback pair）。
 from collectors.wikiru_collector import WikiruCollector
 from collectors.fandom_collector import FandomCollector
+# t_e99d6284: Pocket Tactics GL 是 Bahamut 替代策略選定的 attributable
+# guide 來源。與既有 5 條 collector 並列，由 ``_collect_pockettactics``
+# wrapper 接入 run_cycle。失敗時僅單獨記
+# `pockettactics_source_unavailable`，不升級 server-level health fail。
+from collectors.pockettactics_collector import PocketTacticsCollector
+# t_e99d6284: Facebook TW post 的 deterministic 解析器（補給福利 /
+# 兌換截止期限 anchor）。原本只有 LLM-fallback 一條路，現在官方 Facebook
+# 走 parser-primary 路徑：anchor 完整 → 直接 emit，缺 expiry →
+# 標 llm_required → 仍走 LLM 一條 round-trip 補完。
+from collectors.facebook_parser import parse_facebook_post, to_extraction_results as facebook_to_extraction_results
+# t_e99d6284: Pocket Tactics 對應的 deterministic 解析器（活躍列表 +
+# article:modified_time freshness evidence）。
+from collectors import pockettactics_parser
+# t_e99d6284: same-cycle reconciliation layer. 在 DB 寫入前，把
+# ``(code, server)`` bucket 內多源觀察合併成單一 canonical row，
+# 權威來源優先（official > public wiki > attributable guide >
+# bahamut），tie-break 用 field quality。Fix the UP9VYKDG regression
+# where a Bahamut 7/13 row silently beat the official 2026/7/19 row.
+from collectors.reconcile_same_cycle import (
+    normalize_code,
+    normalize_server,
+    reconcile_same_cycle_observations,
+)
+from collectors.source_authority import (
+    OFFICIAL,
+    PUBLIC_WIKI,
+    ATTRIBUTABLE_GUIDE,
+    BAHAMUT,
+    authority_for_platform,
+)
 # t_80117418: 兩條補充來源的 deterministic parser — primary 抽取
 # 路徑。wikiru_jp / fandom_gl 平台先走 parser，0 row 才丟 LLM
 # fallback（Fandom 過期碼用 `include_expired=False` 在 extraction
@@ -60,6 +90,7 @@ from main_policy import (
     SOURCE_NAME_BAHAMUT,
     SOURCE_NAME_FACEBOOK,
     SOURCE_NAME_FANDOM,
+    SOURCE_NAME_POCKETTACTICS,
     SOURCE_NAME_TWITTER,
     SOURCE_NAME_WIKIRU,
     TAG_SERVER_HEALTH_FAIL,
@@ -726,6 +757,19 @@ def _build_bounded_raw_json(post: dict) -> str | None:
             bounded["fandom_active_rows"] = int(active_rows)
         if expired_rows is not None:
             bounded["fandom_expired_rows"] = int(expired_rows)
+    elif platform == "pockettactics_gl":
+        # t_8c82b997 round-5: persist Pocket Tactics parser hint so
+        # resume Layer 2's ``assess_parser_completeness`` call sees
+        # the collector-asserted parser-row count. Without this
+        # the resume path always degrades to REASON_NO_HINT (the
+        # legacy short-circuit), which silently bypasses the drift
+        # detector.
+        pt_rows = post.get("_pockettactics_parser_rows")
+        if pt_rows is not None:
+            bounded["pockettactics_parser_rows"] = int(pt_rows)
+        pt_modified = post.get("_pockettactics_article_modified_time")
+        if pt_modified is not None:
+            bounded["pockettactics_article_modified_time"] = pt_modified
     return _json.dumps(bounded, ensure_ascii=False)
 
 
@@ -767,7 +811,137 @@ def _restore_parser_hint(post: dict) -> dict:
         post["_fandom_active_rows"] = bounded["fandom_active_rows"]
     if "fandom_expired_rows" in bounded:
         post["_fandom_expired_rows"] = bounded["fandom_expired_rows"]
+    # t_8c82b997 round-5: restore Pocket Tactics hint so resume
+    # Layer 2's ``assess_parser_completeness`` call sees the
+    # collector-asserted parser-row count. Without this restore
+    # the resume path always degrades to REASON_NO_HINT (the
+    # legacy short-circuit), which silently bypasses the drift
+    # detector — a real wiki-structure divergence would never
+    # be caught on resume.
+    if "pockettactics_parser_rows" in bounded:
+        post["_pockettactics_parser_rows"] = bounded[
+            "pockettactics_parser_rows"
+        ]
+    if "pockettactics_article_modified_time" in bounded:
+        post["_pockettactics_article_modified_time"] = bounded[
+            "pockettactics_article_modified_time"
+        ]
     return post
+
+
+# ── t_a212d9d6 Fix #2 + #1: build trusted raw-post context lookup ─────────
+# Per the audit (item 2): ``parser_extractions`` and LLM extraction dicts
+# omit ``platform``; the existing ``authority_for_platform(item.get('platform',''))``
+# fallback then labelled everything as Bahamut, which silently demoted
+# official Facebook / Pocket Tactics rows in the reconciliation. The
+# fix: build a ``post_id → {platform, source_authority}`` lookup from
+# ``raw_posts`` (the trusted collector-asserted platform) ONCE per
+# Step 5 / resume Layer 2 call, and use it to derive the authority for
+# every observation in that cycle. Source authority is a *closed ladder*
+# on platform; we compute it from the trusted platform string so a
+# downstream caller can never read a Bahamut authority from an item that
+# actually came from a Facebook post.
+
+
+def build_post_context_lookup(
+    post_ids: list[str],
+    *,
+    fallback_raw_posts: list[dict] | None = None,
+) -> dict[str, dict]:
+    """Return ``{post_id: {"platform": ..., "source_authority": ...}}``.
+
+    Sources, in order:
+
+      1. ``fallback_raw_posts`` — a list of dicts that already contain
+         ``id`` + ``platform`` (e.g. the ``needing_llm`` / ``all_posts``
+         lists the pipeline already holds in memory). Avoids the DB
+         round-trip when the caller already has the data.
+      2. ``db.get_raw_posts_by_ids`` — a one-shot SQLite lookup of the
+         remaining post_ids not covered by the fallback list. Used when
+         the caller does not already carry the rows in memory (e.g. the
+         resume path).
+
+    The returned ``source_authority`` is the closed-ladder mapping
+    (:func:`collectors.source_authority.authority_for_platform`); an
+    unknown platform maps to ``"bahamut"`` so a missing row never silently
+    beats a known source.
+
+    The lookup is deterministic, read-only, and has no side effects —
+    it's safe to call from both fresh Step 5 and resume Layer 2 with no
+    behavioural divergence.
+    """
+    out: dict[str, dict] = {}
+    # 1. Fallback in-memory rows — usually the ``needing_llm`` /
+    #    ``all_posts`` lists already carry ``platform``.
+    if fallback_raw_posts:
+        for post in fallback_raw_posts:
+            pid = post.get("id", "")
+            if not pid:
+                continue
+            platform = post.get("platform", "") or ""
+            out[pid] = {
+                "platform": platform,
+                "source_authority": authority_for_platform(platform),
+            }
+    # 2. DB lookup for any post_id still missing.
+    missing = [pid for pid in post_ids if pid and pid not in out]
+    if missing:
+        rows = db.get_raw_posts_by_ids(missing)
+        for row in rows:
+            platform = row.get("platform", "") or ""
+            out[row["id"]] = {
+                "platform": platform,
+                "source_authority": authority_for_platform(platform),
+            }
+    return out
+
+
+def _build_observation_rows(
+    all_extracted: list[dict],
+    post_context: dict[str, dict],
+) -> list[dict]:
+    """Flatten every extraction item into ``(code, server, ...)`` rows.
+
+    t_a212d9d6 Fix #1: the per-item loop in Step 5 / resume Layer 2 used
+    to call ``reconcile_same_cycle_observations`` for EACH item in
+    isolation, so observations from distinct sources never coexisted in
+    the same bucket — a Bahamut item processed before a Facebook item
+    would silently win because the Bahamut bucket was the only bucket.
+    The fix is to flatten the cycle's observations first, then reconcile
+    ONCE globally.
+
+    t_a212d9d6 Fix #2: authority comes from the trusted ``post_context``
+    lookup (keyed by post_id, populated from ``raw_posts.platform``),
+    NOT from the untrusted extraction output's ``item.get("platform")``
+    field (which the parsers / LLM extractor don't fill in).
+
+    The output rows are ready to be passed directly to
+    :func:`collectors.reconcile_same_cycle.reconcile_same_cycle_observations`.
+    """
+    observations: list[dict] = []
+    for item in all_extracted:
+        if not item.get("has_code"):
+            continue
+        post_id = item.get("post_id", "")
+        ctx = post_context.get(post_id) or {}
+        source_authority = ctx.get("source_authority") or authority_for_platform("")
+        # Item's display fields (server / reward / expiry / source_url) stay
+        # verbatim so the reconciler's tiebreaker still compares field
+        # quality correctly. We only override the source_authority to the
+        # trusted raw-post value.
+        server = normalize_server(item.get("server", "") or "")
+        for code_str in item.get("codes_found", []):
+            observations.append({
+                "code": code_str,
+                "code_normalized": normalize_code(code_str),
+                "server": server,
+                "expiry_hint": item.get("expiry_hint") or "",
+                "reward_description": item.get("reward_description") or "",
+                "source_url": item.get("source_url") or "",
+                "source_authority": source_authority,
+                "post_id": post_id,
+            })
+    return observations
 
 
 class CodeBot:
@@ -790,6 +964,12 @@ class CodeBot:
         # 進 ``pipeline_runs.source_unavailable``。
         self.wikiru_collector = WikiruCollector()
         self.fandom_collector = FandomCollector()
+        # t_e99d6284: Pocket Tactics is the GL attributable-guide
+        # source selected by the Bahamut-replacement investigation.
+        # It joins the existing 5-source set as a 6th source (still
+        # ranked below the public wiki / official / Wikiru / Fandom
+        # tier for the same-cycle reconciliation).
+        self.pockettactics_collector = PocketTacticsCollector()
         self.llm_filter = LLMFineFilter()
         self.publisher = BlueskyPublisher()
 
@@ -800,6 +980,10 @@ class CodeBot:
         self._twitter_ok: bool = False
         self._facebook_ok: bool = False
         self._bahamut_ok: bool = False
+        # Last collector diagnostic is in-memory cycle state only. It lets
+        # production probes distinguish a fail-closed empty return from a
+        # healthy empty source without mutating the prior checkpoint.
+        self._bahamut_error: str | None = None
         # t_80117418: 兩條「補充來源」對應的 ok 旗標。預設 False，
         # 由 ``_collect_wikiru`` / ``_collect_fandom`` 開頭 reset，
         # 成功後設 True。read by ``_update_checkpoints`` 走
@@ -808,6 +992,11 @@ class CodeBot:
         # ``wikiru_source_unavailable`` / ``fandom_source_unavailable``。
         self._wikiru_ok: bool = False
         self._fandom_ok: bool = False
+        # t_e99d6284: Pocket Tactics 同樣有 ok 旗標。預設 False，
+        # ``_collect_pockettactics`` 開頭 reset；成功後設 True。
+        # ``_update_checkpoints`` 根據旗標決定是否 append
+        # ``pockettactics_source_unavailable``。
+        self._pockettactics_ok: bool = False
         # H1: per-server Nitter outage signal set by ``_collect_twitter``
         # from the 4-tuple ``fetch_recent_tweets`` return. Read by
         # ``_update_checkpoints`` to emit
@@ -875,7 +1064,14 @@ class CodeBot:
         # This fixes the "5YRBRF9 / GACHAGAMING1999 mislabeled as New"
         # regression reported by Kal'tsit.
         bahamut_checkpoint = self._load_bahamut_checkpoint()
-        is_cold_start_bahamut: bool = (bahamut_checkpoint is None)
+        # ``_load_bahamut_checkpoint`` returns the legacy raw-hash value via
+        # the ``last_seen_text_sha256`` alias. Cold-start suppression only
+        # applies when there is *no* checkpoint row at all (a fresh DB or
+        # wiped pipeline_checkpoints), not when a legacy row survives.
+        is_cold_start_bahamut: bool = (
+            bahamut_checkpoint is None
+            or not self._has_bahamut_semantic_checkpoint()
+        )
         # t_7c3c24b1 B2: Wikiru JP / Fandom GL 兩條 wiki / promo page
         # 來源同樣是 in-place edit 的長青頁面，與 Bahamut 共用同一份
         # cold-start baseline suppression 機制。Checkpoints 由 Step 1
@@ -886,8 +1082,17 @@ class CodeBot:
         # 上一輪 crashed-mid-extract 的 resume 也走同樣 suppression。
         wikiru_checkpoint = self._load_wikiru_checkpoint()
         fandom_checkpoint = self._load_fandom_checkpoint()
+        # t_e99d6284: Pocket Tactics is an in-place-edit evergreen
+        # page like Bahamut / Wikiru / Fandom — same cold-start
+        # baseline-suppression mechanic applies. Load the checkpoint
+        # BEFORE the resume path so the cold-start flag is sticky for
+        # the whole cycle.
+        pockettactics_checkpoint = self._load_pockettactics_checkpoint()
         is_cold_start_wikiru: bool = (wikiru_checkpoint is None)
         is_cold_start_fandom: bool = (fandom_checkpoint is None)
+        is_cold_start_pockettactics: bool = (
+            pockettactics_checkpoint is None
+        )
 
         try:
             # ── Step 0: Resume — recover posts stuck at intermediate stages ─────
@@ -910,6 +1115,7 @@ class CodeBot:
                 is_cold_start_bahamut=is_cold_start_bahamut,
                 is_cold_start_wikiru=is_cold_start_wikiru,
                 is_cold_start_fandom=is_cold_start_fandom,
+                is_cold_start_pockettactics=is_cold_start_pockettactics,
             )
             # P1-A: accumulate LLM cycle stats from resume Layer 2 BEFORE
             # the Step 5 call resets the LLM filter's per-call state.
@@ -961,6 +1167,15 @@ class CodeBot:
             # fail-closed 模式。
             wikiru_posts, wikiru_checkpoint_update = self._collect_wikiru(wikiru_checkpoint)
             fandom_posts, fandom_checkpoint_update = self._collect_fandom(fandom_checkpoint)
+            # t_e99d6284: Pocket Tactics 6th source — collected
+            # alongside the others. ``_pockettactics_ok`` reflects a
+            # clean fetch (HTTP 200 + parser returned non-empty rows);
+            # structural drift raises ValueError from the wrapper which
+            # sets ``_pockettactics_ok = False`` so the source is
+            # marked unavailable but the cycle continues.
+            pockettactics_posts, pockettactics_checkpoint_update = (
+                self._collect_pockettactics(pockettactics_checkpoint)
+            )
 
             # t_2b0f061a: build a set of Bahamut synthetic post_ids so Step 5
             # can apply the cold-start baseline suppression gate per-code
@@ -982,6 +1197,13 @@ class CodeBot:
             }
             fandom_post_ids: set[str] = {
                 p["id"] for p in fandom_posts if p.get("id")
+            }
+            # t_e99d6284: same post-id set trick for Pocket Tactics
+            # GL — the cold-start baseline suppression gate needs to
+            # know "did this code come from a Pocket Tactics post
+            # observed during this cold-start cycle?".
+            pockettactics_post_ids: set[str] = {
+                p["id"] for p in pockettactics_posts if p.get("id")
             }
             # is_cold_start_bahamut is sticky: if the checkpoint was None at
             # the start, this is the first observation and every newly
@@ -1015,15 +1237,25 @@ class CodeBot:
                     "and excluded from the publish queue.",
                     len(fandom_post_ids),
                 )
+            # t_e99d6284: same log line for Pocket Tactics so the
+            # operator can confirm the cold-start gate fired.
+            if is_cold_start_pockettactics and pockettactics_checkpoint_update is not None and pockettactics_post_ids:
+                logger.info(
+                    "Pocket Tactics GL cold-start baseline suppression ENABLED for this cycle: "
+                    "checkpoint was None at start, %d new synthetic post(s) observed; "
+                    "extracted codes will be tagged publish_state='baseline_suppressed' "
+                    "and excluded from the publish queue.",
+                    len(pockettactics_post_ids),
+                )
 
-            all_posts = twitter_posts + facebook_posts + bahamut_posts + wikiru_posts + fandom_posts
+            all_posts = twitter_posts + facebook_posts + bahamut_posts + wikiru_posts + fandom_posts + pockettactics_posts
             metrics["posts_collected"] = len(all_posts)
             logger.info(
                 "Collected %d posts (Twitter: %d, Facebook: %d, Bahamut: %d, "
-                "Wikiru: %d, Fandom: %d)",
+                "Wikiru: %d, Fandom: %d, PocketTactics: %d)",
                 len(all_posts),
                 len(twitter_posts), len(facebook_posts), len(bahamut_posts),
-                len(wikiru_posts), len(fandom_posts),
+                len(wikiru_posts), len(fandom_posts), len(pockettactics_posts),
             )
 
             if not all_posts:
@@ -1032,12 +1264,14 @@ class CodeBot:
                 # （即使都沒新 post，也要走 main_policy.decide_checkpoint_actions
                 # 5 條 tuple 流程）。Wikiru / Fandom 在
                 # update=None 預設下不會 save。
+                # t_e99d6284: 6 條來源 — 帶上 pockettactics_update。
                 self._update_checkpoints(
                     twitter_checkpoint_update,
                     facebook_checkpoint_update,
                     bahamut_checkpoint_update,
                     wikiru_update=wikiru_checkpoint_update,
                     fandom_update=fandom_checkpoint_update,
+                    pockettactics_update=pockettactics_checkpoint_update,
                 )
                 return True
 
@@ -1075,12 +1309,14 @@ class CodeBot:
                 logger.info("No new posts to filter; cycle complete.")
                 # Still update checkpoints if collectors succeeded (no new posts is not a failure)
                 # t_80117418: 5 條來源全部帶入。
+                # t_e99d6284: 6 條來源 — 帶上 pockettactics_update。
                 self._update_checkpoints(
                     twitter_checkpoint_update,
                     facebook_checkpoint_update,
                     bahamut_checkpoint_update,
                     wikiru_update=wikiru_checkpoint_update,
                     fandom_update=fandom_checkpoint_update,
+                    pockettactics_update=pockettactics_checkpoint_update,
                 )
                 return True
 
@@ -1239,6 +1475,92 @@ class CodeBot:
                             metrics.get("parser_quality_incomplete", 0) + 1
                         )
                         llm_candidates.append(post)
+                    elif platform == "pockettactics_gl":
+                        # t_e99d6284: Pocket Tactics GL parser-primary
+                        # extraction. Deterministic parser anchors on
+                        # ``Here are all of the new Reverse: 1999 codes``
+                        # and emits one entry per active code. Pocket
+                        # Tactics pages carry no per-code expiry, so the
+                        # parser emits empty expiry_hint — the
+                        # freshness gate is the page-wide
+                        # ``article:modified_time`` (kept in the
+                        # collector's checkpoint, not the per-row data).
+                        # The completeness guard still fires on
+                        # _pockettactics_parser_rows mismatch (e.g.
+                        # wiki structure drift).
+                        rows = pockettactics_parser.parse_pockettactics_page(
+                            post.get("text", "") or "",
+                            source_url=post.get("url", "") or "",
+                        )
+                        quality = assess_parser_completeness(
+                            platform="pockettactics_gl",
+                            rows=rows,
+                            collector_hint=post,
+                            source_url=post.get("url", "") or "",
+                        )
+                        if quality.reason in (
+                            REASON_COMPLETE,
+                            REASON_NO_HINT,
+                        ):
+                            parser_extractions.extend(
+                                pockettactics_parser.to_extraction_results(
+                                    rows, post,
+                                )
+                            )
+                            db.mark_parser_handled(
+                                post.get("id", ""), "pockettactics",
+                            )
+                            continue
+                        logger.warning(
+                            "t_e99d6284 Pocket Tactics parser incomplete "
+                            "for post_id=%s reason=%s; falling back "
+                            "to LLM (no mark_parser_handled). detail=%s",
+                            post.get("id", ""), quality.reason,
+                            quality.detail,
+                        )
+                        metrics["parser_quality_incomplete"] = (
+                            metrics.get("parser_quality_incomplete", 0) + 1
+                        )
+                        llm_candidates.append(post)
+                    elif platform == "facebook":
+                        # t_e99d6284: Facebook TW parser-primary
+                        # extraction. The deterministic parser anchors
+                        # on ``請收下補給福利：<CODE>`` +
+                        # ``兌換截止期限：YYYY/M/D HH:MM``. When the
+                        # expiry anchor is missing the parser sets
+                        # ``llm_required=True`` on the row; we then
+                        # push the post to LLM so it can fill in the
+                        # expiry, and use the parser's partial
+                        # extraction as the deterministic fallback if
+                        # the LLM round-trip times out.
+                        rows = parse_facebook_post(
+                            post.get("text", "") or "",
+                            source_url=post.get("url", "") or "",
+                        )
+                        if rows and not any(r.get("llm_required") for r in rows):
+                            # Deterministic extraction is complete —
+                            # short-circuit, no LLM round-trip needed.
+                            parser_extractions.extend(
+                                facebook_to_extraction_results(rows, post)
+                            )
+                            db.mark_parser_handled(
+                                post.get("id", ""), "facebook",
+                            )
+                            continue
+                        if rows:
+                            # Parser produced partial rows (code but no
+                            # expiry, or vice versa). Push the post to
+                            # LLM so the existing fine_filter can fill
+                            # in the missing fields; the parser rows
+                            # are kept as a deterministic fallback in
+                            # case the LLM times out (Step 7 dedups on
+                            # ``(code, server)`` so the LLM-extracted
+                            # row supersedes the partial parser row).
+                            metrics["parser_partial_extractions"] = (
+                                metrics.get("parser_partial_extractions", 0)
+                                + len(rows)
+                            )
+                        llm_candidates.append(post)
                     else:
                         llm_candidates.append(post)
             if llm_candidates:
@@ -1298,93 +1620,205 @@ class CodeBot:
                     len(candidates),
                 )
 
-            for item in all_extracted:
-                if not item.get("has_code"):
+            # t_a212d9d6 Fix #1 + #2 + #4: flatten the cycle's
+            # observations, reconcile once globally, then insert
+            # winners. The previous code called the reconciler inside
+            # the ``for item in all_extracted`` loop, so observations
+            # from distinct sources never coexisted in the same
+            # ``(code, server)`` bucket — a Bahamut item processed
+            # before a Facebook item would silently win because the
+            # Bahamut bucket was the only bucket. The fix is to
+            # flatten everything first, then reconcile once.
+            #
+            # Source authority is derived from the trusted
+            # ``raw_posts.platform`` column via
+            # ``build_post_context_lookup`` (Fix #2). The extraction
+            # items don't carry ``platform`` — both the deterministic
+            # parser ``to_extraction_results`` helpers and the LLM
+            # extractor skip it — so reading
+            # ``item.get("platform", "")`` previously returned ``""``
+            # and every row collapsed to ``"bahamut"`` authority.
+            #
+            # Provenance (Fix #4): when a winner loses to an existing
+            # canonical row (duplicate insert returns False), the
+            # helper records a provenance row keyed by ``(code_id,
+            # post_id)`` so the multi-source observation is durable.
+            post_ids = [
+                item.get("post_id", "") for item in all_extracted
+                if item.get("post_id")
+            ]
+            post_context = build_post_context_lookup(
+                post_ids,
+                fallback_raw_posts=list(all_posts),
+            )
+            observations = _build_observation_rows(all_extracted, post_context)
+            cycle_winners = (
+                reconcile_same_cycle_observations(observations)
+                if observations else []
+            )
+            # Pre-compute cold-start suppression reason for each
+            # post_id so the insert loop stays flat.
+            cold_start_suppression: dict[str, str] = {}
+            if is_cold_start_bahamut and bahamut_post_ids:
+                for pid in bahamut_post_ids:
+                    cold_start_suppression[pid] = "bahamut_cold_start_baseline"
+            if is_cold_start_wikiru and wikiru_post_ids:
+                for pid in wikiru_post_ids:
+                    cold_start_suppression[pid] = "wikiru_cold_start_baseline"
+            if is_cold_start_fandom and fandom_post_ids:
+                for pid in fandom_post_ids:
+                    cold_start_suppression[pid] = "fandom_cold_start_baseline"
+            if is_cold_start_pockettactics and pockettactics_post_ids:
+                for pid in pockettactics_post_ids:
+                    cold_start_suppression[pid] = "pockettactics_cold_start_baseline"
+
+            for winner in cycle_winners:
+                code_str = winner.get("code", "")
+                if not code_str:
                     continue
-                # t_2b0f061a: cold-start baseline suppression gate. If
-                # this cycle is the first observation of the Bahamut
-                # thread (checkpoint was None at the start) AND the
-                # item came from a Bahamut synthetic post, tag every
-                # extracted code as publish_state='baseline_suppressed'
-                # so it never enters the publish queue — not in this
-                # cycle, not via resume Layer 3 next cycle, not via
-                # any future cycle. The code+server unique index still
-                # applies, so a duplicate insert from a later cycle
-                # (e.g. checkpoint lost, re-extraction) is rejected
-                # and the original suppression is preserved.
-                # t_80117418: parser-extracted items (wikiru / fandom)
-                # carry the same post_id from the collector 提供的
-                # synthetic post — 若該 post 不在 bahamut_post_ids
-                # 內，``is_bahamut_cold_start`` 仍為 False，行為
-                # 等價於原 LLM 路徑。
-                #
-                # t_7c3c24b1 B2: extend the same gate to Wikiru JP
-                # and Fandom GL posts. Each platform uses its own
-                # reason so the operator can tell which source's
-                # baseline fired.
-                item_post_id = item.get("post_id", "")
-                is_bahamut_cold_start = (
-                    is_cold_start_bahamut
-                    and bahamut_post_ids
-                    and item_post_id in bahamut_post_ids
+                # Loser observations whose post_id is not the
+                # winner's post_id stay recorded as PROVENANCE only —
+                # the canonical row's expiry / reward / source_url
+                # are NEVER overwritten by a lower-authority source.
+                winner_post_id = winner.get("post_id", "")
+                winner_authority = (
+                    post_context.get(winner_post_id, {}).get(
+                        "source_authority"
+                    )
+                    or winner.get("source_authority")
+                    or authority_for_platform("")
                 )
-                is_wikiru_cold_start = (
-                    is_cold_start_wikiru
-                    and wikiru_post_ids
-                    and item_post_id in wikiru_post_ids
+                item_reward = str(
+                    winner.get("reward_description") or ""
                 )
-                is_fandom_cold_start = (
-                    is_cold_start_fandom
-                    and fandom_post_ids
-                    and item_post_id in fandom_post_ids
+                item_expiry_hint = str(winner.get("expiry_hint") or "")
+                item_source_url = str(winner.get("source_url") or "")
+                suppressed_reason = cold_start_suppression.get(winner_post_id)
+                # Build the canonical insert kwargs. The
+                # ``insert_extracted_code_with_provenance`` helper
+                # returns ``{"inserted": bool, "provenance_recorded":
+                # bool, "code_id": int}`` so the caller can distinguish
+                # a fresh canonical row from a provenance-only update.
+                result = db.insert_extracted_code_with_provenance(
+                    post_id=winner_post_id,
+                    code=code_str,
+                    server=winner.get("server", "UNKNOWN"),
+                    source_authority=winner_authority,
+                    reward_description=item_reward,
+                    expiry_hint=item_expiry_hint,
+                    code_in_image=False,
+                    confidence=None,
+                    source_url=item_source_url,
+                    publish_state=(
+                        "baseline_suppressed"
+                        if suppressed_reason is not None else None
+                    ),
+                    publish_suppressed_reason=suppressed_reason,
                 )
-                if is_bahamut_cold_start:
-                    suppressed_reason = "bahamut_cold_start_baseline"
-                elif is_wikiru_cold_start:
-                    suppressed_reason = "wikiru_cold_start_baseline"
-                elif is_fandom_cold_start:
-                    suppressed_reason = "fandom_cold_start_baseline"
+                if result["inserted"]:
+                    metrics["codes_inserted"] += 1
+                    if suppressed_reason is not None:
+                        logger.info(
+                            "  New code (BASELINE SUPPRESSED, %s): %s [%s] — "
+                            "first snapshot, not eligible for publish",
+                            suppressed_reason, code_str,
+                            winner.get("server"),
+                        )
+                    else:
+                        logger.info(
+                            "  New code extracted: %s [%s] "
+                            "(authority=%s)",
+                            code_str, winner.get("server"),
+                            winner_authority,
+                        )
+                elif result["provenance_recorded"]:
+                    # Existing canonical row preserved; new observation
+                    # recorded as provenance — the canonical row keeps
+                    # its higher-authority expiry / reward / source_url.
+                    logger.info(
+                        "  Code %s [%s] already canonicalised; "
+                        "observation recorded as provenance "
+                        "(authority=%s, source_post=%s)",
+                        code_str, winner.get("server"),
+                        winner_authority, winner_post_id,
+                    )
                 else:
-                    suppressed_reason = None
-                for code_str in item.get("codes_found", []):
-                        if suppressed_reason is not None:
-                            inserted = db.insert_extracted_code(
-                                post_id=item["post_id"],
-                                code=code_str,
-                                server=item.get("server", "UNKNOWN"),
-                                reward_description=item.get("reward_description"),
-                                expiry_hint=item.get("expiry_hint"),
-                                code_in_image=item.get("code_in_image", False),
-                                confidence=item.get("confidence"),
-                                source_url=item.get("source_url"),
-                                publish_state="baseline_suppressed",
-                                publish_suppressed_reason=suppressed_reason,
-                            )
-                        else:
-                            inserted = db.insert_extracted_code(
-                                post_id=item["post_id"],
-                                code=code_str,
-                                server=item.get("server", "UNKNOWN"),
-                                reward_description=item.get("reward_description"),
-                                expiry_hint=item.get("expiry_hint"),
-                                code_in_image=item.get("code_in_image", False),
-                                confidence=item.get("confidence"),
-                                source_url=item.get("source_url"),
-                            )
-                        if inserted:
-                            metrics["codes_inserted"] += 1
-                            if suppressed_reason is not None:
-                                logger.info(
-                                    "  New code (BASELINE SUPPRESSED, %s): %s [%s] — "
-                                    "first snapshot, not eligible for publish",
-                                    suppressed_reason, code_str, item.get("server"),
-                                )
-                            else:
-                                logger.info("  New code extracted: %s [%s]", code_str, item.get("server"))
-                        else:
-                            logger.debug("  Duplicate code skipped: %s [%s]", code_str, item.get("server"))
-            else:
-                logger.info("No candidates for LLM filter.")
+                    logger.debug(
+                        "  Duplicate code skipped: %s [%s]",
+                        code_str, winner.get("server"),
+                    )
+
+            # Build the set of WINNER OBSERVATION identities to skip.
+            # Each canonical winner is uniquely identified by
+            # ``(code, server, post_id)`` — the (code, server) pair
+            # identifies the canonical row, and the post_id identifies
+            # WHICH observation became that canonical row.
+            #
+            # Round-3 fix: the skip key MUST include the post_id. A
+            # single post can win one code and lose another (e.g. a
+            # Bahamut post observing ``ONLYBH`` and ``SHARED`` while a
+            # Facebook post only observes ``SHARED``). Globally
+            # skipping the Bahamut post_id because it won ``ONLYBH``
+            # would erase the Bahamut provenance for ``SHARED``,
+            # defeating the multi-source evidence guarantee.
+            winner_obs_identities = {
+                (
+                    normalize_code(w.get("code") or ""),
+                    normalize_server(w.get("server") or ""),
+                    w.get("post_id", "") or "",
+                )
+                for w in cycle_winners
+            }
+            for obs in observations:
+                obs_post_id = obs.get("post_id", "")
+                if not obs_post_id:
+                    continue
+                code_n = normalize_code(obs.get("code") or "")
+                server_n = normalize_server(obs.get("server") or "")
+                if not code_n or not server_n:
+                    continue
+                # Round-3 fix: skip only when THIS observation IS the
+                # canonical winner for its identity. Other losers for
+                # the same identity (or losers from this post_id for a
+                # different code) must still be recorded.
+                if (code_n, server_n, obs_post_id) in winner_obs_identities:
+                    # The canonical row already represents this exact
+                    # observation — skip the duplicate write.
+                    continue
+                # The canonical row already exists from the winner
+                # insert path above (winner IS the first observation
+                # for that bucket in this cycle, or a prior cycle).
+                # The loser just adds a provenance row.
+                code_id = db.get_code_id_by_canonical_identity(
+                    code_n, server_n,
+                )
+                if code_id is None:
+                    # No canonical row exists — this can only happen
+                    # if the winner insert silently failed. Skip
+                    # rather than try to insert a fresh row, since
+                    # the loser's lower-authority fields would
+                    # otherwise overwrite a future winner.
+                    continue
+                obs_authority = (
+                    obs.get("source_authority")
+                    or post_context.get(obs_post_id, {}).get(
+                        "source_authority"
+                    )
+                    or authority_for_platform("")
+                )
+                recorded = db.record_code_provenance(
+                    code_id,
+                    source_authority=obs_authority,
+                    post_id=obs_post_id,
+                    post_url=obs.get("source_url") or "",
+                )
+                if recorded:
+                    logger.info(
+                        "  Code %s [%s] loser observation recorded "
+                        "as provenance (authority=%s, source_post=%s)",
+                        code_n, server_n,
+                        obs_authority, obs_post_id,
+                    )
 
             # ── Step 6: Expire old codes ──────────────────────────────────────
             db.mark_expired_codes()
@@ -1588,12 +2022,14 @@ class CodeBot:
             # t_80117418: 5 條來源（Twitter / Facebook / Bahamut / Wikiru /
             # Fandom）一併推進，由 ``_update_checkpoints`` 內的
             # ``decide_checkpoint_actions`` 走 5-tuple 判定哪些該 save。
+            # t_e99d6284: 6 條來源 — 帶上 pockettactics_update。
             self._update_checkpoints(
                 twitter_checkpoint_update,
                 facebook_checkpoint_update,
                 bahamut_checkpoint_update,
                 wikiru_update=wikiru_checkpoint_update,
                 fandom_update=fandom_checkpoint_update,
+                pockettactics_update=pockettactics_checkpoint_update,
             )
 
         except Exception as exc:
@@ -1720,14 +2156,98 @@ class CodeBot:
         }
 
     def _load_bahamut_checkpoint(self) -> dict | None:
-        """Load Bahamut checkpoint from SQLite. Returns dict keyed by server or None."""
+        """Load Bahamut checkpoint from SQLite. Returns dict keyed by server or None.
+
+        Round-3 fix: distinguish a present-but-invalid ``cursor_json`` from
+        an absent one. Truncated JSON, non-dict top-level, and other
+        malformed shapes are NOT silently reinterpreted as a legacy
+        checkpoint (that path let a corrupted row erase the strict-decoded
+        baseline identity, then the next cycle re-emitted the snapshot
+        as ``new``). When ``cursor_json`` is present-but-invalid we
+        surface a corruption marker on the returned dict and leave the
+        stored bytes unchanged; ``_collect_bahamut`` flips
+        ``_bahamut_ok`` to False so the cycle fails closed without
+        advancing the checkpoint or growing the downstream tables.
+
+        The legacy ``cursor_value`` alias still maps to
+        ``last_seen_text_sha256`` for genuinely-old checkpoints whose
+        ``cursor_json`` is empty (the one-time validated semantic
+        migration path).
+        """
         cp = db.get_checkpoint("bahamut", "TW", "TW")
         if not cp:
             return None
         cursor_json = cp.get("cursor_json")
         import json
-        cursor = json.loads(cursor_json) if cursor_json else {}
-        return cursor if cursor else None
+
+        # Round-3: present-but-invalid cursor_json is a source failure.
+        # A truly-absent cursor_json (``None`` / ``""``) is the legacy
+        # fresh-DB migration branch and stays untouched.
+        if cursor_json:
+            try:
+                decoded = json.loads(cursor_json)
+            except (TypeError, ValueError) as exc:
+                return {
+                    "_bahamut_cursor_corrupted": True,
+                    "_bahamut_cursor_reason": (
+                        "cursor_json_truncated_or_invalid_json"
+                    ),
+                    "_bahamut_cursor_error": str(exc),
+                }
+            if not isinstance(decoded, dict):
+                return {
+                    "_bahamut_cursor_corrupted": True,
+                    "_bahamut_cursor_reason": (
+                        "cursor_json_top_level_not_dict:"
+                        f"{type(decoded).__name__}"
+                    ),
+                }
+            cursor: dict = decoded
+        else:
+            cursor = {}
+        # Preserve legacy rows without rewriting them. Older checkpoints may
+        # hold only cursor_value/raw hash and no JSON semantic field; exposing
+        # that value as last_seen_text_sha256 lets the collector perform the
+        # one-time validated semantic-baseline migration.
+        if not cursor.get("last_seen_text_sha256") and cp.get("cursor_value"):
+            cursor["last_seen_text_sha256"] = cp["cursor_value"]
+        for source_key, target_key in (
+            ("last_seen_created_at", "last_seen_created_at"),
+            ("last_seen_text_snippet", "last_seen_text_snippet"),
+        ):
+            if not cursor.get(target_key) and cp.get(source_key):
+                cursor[target_key] = cp[source_key]
+        return cursor or None
+
+    def _has_bahamut_semantic_checkpoint(self) -> bool:
+        """Return True iff a Bahamut checkpoint row exists that already
+        carries a semantic (provider-independent) hash.
+
+        ``_load_bahamut_checkpoint`` is permissive: it surfaces the legacy
+        raw-hash value via the ``last_seen_text_sha256`` alias so the
+        collector can perform the one-time semantic migration. That alias
+        would otherwise confuse cold-start suppression, which must only
+        fire on truly fresh DBs. A checkpoint row whose ``cursor_json``
+        already carries ``last_seen_code_payload_sha256`` is the
+        post-migration shape; a row whose ``cursor_value`` is set but
+        whose JSON envelope is empty is the legacy shape we must
+        migrate through the formal collector path.
+        """
+        cp = db.get_checkpoint("bahamut", "TW", "TW")
+        if not cp:
+            return False
+        cursor_json = cp.get("cursor_json")
+        if not cursor_json:
+            return False
+        import json
+        try:
+            decoded = json.loads(cursor_json)
+        except (TypeError, ValueError):
+            return False
+        return bool(
+            isinstance(decoded, dict)
+            and decoded.get("last_seen_code_payload_sha256")
+        )
 
     def _save_twitter_checkpoint(self, update: dict):
         """Save Twitter/Nitter checkpoint updates for each server."""
@@ -1748,12 +2268,13 @@ class CodeBot:
         """Save Bahamut first-floor content-hash checkpoint."""
         import json
         cursor_json = json.dumps(update, ensure_ascii=False)
+        cursor_value = update.get("last_seen_code_payload_sha256") or update.get("last_seen_text_sha256", "")
         db.upsert_checkpoint(
             source="bahamut",
             account="TW",
             server="TW",
             cursor_type="content_hash",
-            cursor_value=update.get("last_seen_text_sha256"),
+            cursor_value=cursor_value,
             cursor_json=cursor_json,
             last_seen_created_at=update.get("last_seen_created_at"),
             last_seen_text_snippet=update.get("last_seen_text_snippet"),
@@ -1977,6 +2498,74 @@ class CodeBot:
             last_seen_text_snippet=update.get("last_seen_text_snippet"),
         )
 
+    # ── Pocket Tactics checkpoint helpers (t_e99d6284) ─────────────────────
+
+    def _load_pockettactics_checkpoint(self) -> dict | None:
+        """Load Pocket Tactics GL checkpoint.
+
+        Pocket Tactics uses the same ``content_hash`` cursor type as
+        Wikiru / Fandom; the freshness evidence is stored as
+        ``last_seen_article_modified_time`` inside ``cursor_json`` and
+        is consumed by ``PocketTacticsCollector._checkpoint_freshness``.
+        """
+        cp = db.get_checkpoint("pockettactics", "PocketTactics", "GL")
+        if cp is None:
+            return None
+        import json as _json
+        cursor_json = cp.get("cursor_json") or ""
+        try:
+            inner = _json.loads(cursor_json) if cursor_json else {}
+        except Exception:
+            inner = {}
+        # Flatten the cursor_json into the public checkpoint shape so
+        # callers don't need to know about the storage layer's
+        # nested format.
+        out = dict(inner)
+        if "last_seen_text_sha256" not in out and cp.get("cursor_value"):
+            out["last_seen_text_sha256"] = cp["cursor_value"]
+        return out
+
+    def _save_pockettactics_checkpoint(self, update: dict | None):
+        """Save Pocket Tactics GL content-hash + freshness checkpoint.
+
+        ``cursor_value`` is the page body sha (acts as the same
+        ``content_hash`` cursor type that Wikiru / Fandom use so the
+        storage layer's index layout stays symmetric). The full
+        update payload (including the freshness evidence
+        ``last_seen_article_modified_time``) is preserved in
+        ``cursor_json`` so ``_load_pockettactics_checkpoint`` can
+        recover it on the next cycle.
+
+        ``update`` is typed as ``dict | None`` for symmetry with the
+        other ``_save_*_checkpoint`` helpers; the None branch is a
+        defensive no-op (callers pre-check ``should_save=True``).
+        """
+        if not update:
+            return
+        import json
+        cursor_value = update.get("last_seen_text_sha256", "")
+        cursor_json = json.dumps(update, ensure_ascii=False)
+        # t_a212d9d6: the checkpoint row must carry the synthetic post
+        # id (``f"pt_{body_sha[:16]}"`` from the collector). The
+        # collector payload does not echo the post id (the id is
+        # derived from the body sha that already lives in
+        # ``cursor_value``), so we reconstruct it deterministically
+        # here for audit-friendliness.
+        synthetic_post_id = ""
+        if cursor_value:
+            synthetic_post_id = f"pt_{cursor_value[:16]}"
+        db.upsert_checkpoint(
+            source="pockettactics",
+            account="PocketTactics",
+            server="GL",
+            cursor_type="content_hash",
+            cursor_value=cursor_value,
+            cursor_json=cursor_json,
+            last_seen_post_id=synthetic_post_id or None,
+            last_seen_created_at=update.get("last_seen_article_modified_time"),
+            last_seen_text_snippet=update.get("last_seen_text_snippet"),
+        )
+
     def _update_checkpoints(
         self,
         twitter_update: dict | None,
@@ -1985,6 +2574,7 @@ class CodeBot:
         *,
         wikiru_update: dict | None = None,
         fandom_update: dict | None = None,
+        pockettactics_update: dict | None = None,
     ):
         """
         P1-C: per-source independent checkpoint updates.
@@ -2010,6 +2600,13 @@ class CodeBot:
         副作用；只把決策邏輯換成 helper 呼叫。行為完全等價（見
         ``tests/test_p3a_main_policy.py`` 與既有 ``test_p1c_d_health_policy``
         端對端回歸）。
+
+        t_e99d6284: 6th source — Pocket Tactics 加入，呼叫
+        ``decide_checkpoint_actions`` 與
+        ``compute_source_unavailable_tags`` 都帶上
+        ``pockettactics_ok`` / ``pockettactics_update``。Wikiru /
+        Fandom / Pocket Tactics 三條補充來源都走相同的「非
+        upstream+fallback pair」語意 — 失效不升級為 server_health_fail。
         """
         twitter_failed = not self._twitter_ok
         facebook_failed = not self._facebook_ok
@@ -2021,14 +2618,18 @@ class CodeBot:
         # 升級條件。
         wikiru_failed = not self._wikiru_ok
         fandom_failed = not self._fandom_ok
+        # t_e99d6284: Pocket Tactics 同樣有 ok 旗標。
+        pockettactics_failed = not self._pockettactics_ok
 
         # P3-A：原 inline 五段 append 改為呼叫 helper。輸出順序、tag 內容、
         # server_health_fail 升級條件均與 P1-C / P1-D 行為完全一致。
         # t_80117418: 兩條補充來源對應的 wikiru_ok / fandom_ok 也帶入
         # helper；helper 內自動決定是否 append Wikiru / Fandom tag。
+        # t_e99d6284: 6th source 加入 — pockettactics_ok 一併帶入。
         for tag in compute_source_unavailable_tags(
             self._twitter_ok, self._facebook_ok, self._bahamut_ok,
             wikiru_ok=self._wikiru_ok, fandom_ok=self._fandom_ok,
+            pockettactics_ok=self._pockettactics_ok,
         ):
             self._source_unavailable.append(tag)
 
@@ -2060,6 +2661,9 @@ class CodeBot:
             twitter_update, facebook_update, bahamut_update,
             wikiru_ok=self._wikiru_ok, fandom_ok=self._fandom_ok,
             wikiru_update=wikiru_update, fandom_update=fandom_update,
+            # t_e99d6284: 6th source 加入。
+            pockettactics_ok=self._pockettactics_ok,
+            pockettactics_update=pockettactics_update,
         )
         for source_name, update, should_save in decisions:
             if should_save:
@@ -2086,6 +2690,17 @@ class CodeBot:
                     # ``FandomCollector.fetch_recent_posts`` 契約）。
                     self._save_fandom_checkpoint(update)
                     logger.info("Fandom GL checkpoint updated: %s", update)
+                elif source_name == SOURCE_NAME_POCKETTACTICS:
+                    # t_e99d6284: Pocket Tactics GL 6th source
+                    # checkpoint 推進。cursor_json 內含
+                    # last_seen_text_sha256 / last_seen_article_modified_time
+                    # / last_seen_parser_row_count / last_seen_url
+                    # / last_seen_text_snippet（per
+                    # ``PocketTacticsCollector.fetch_recent_posts`` 契約）。
+                    self._save_pockettactics_checkpoint(update)
+                    logger.info(
+                        "Pocket Tactics GL checkpoint updated: %s", update
+                    )
             elif source_name == SOURCE_NAME_TWITTER and twitter_failed:
                 # 等價於原 `elif twitter_failed: logger.warning(...)`；
                 # 沒有新貼文（update 為 None）時本來就不會有 warning。
@@ -2125,6 +2740,7 @@ class CodeBot:
         is_cold_start_bahamut: bool = False,
         is_cold_start_wikiru: bool = False,
         is_cold_start_fandom: bool = False,
+        is_cold_start_pockettactics: bool = False,
     ) -> tuple[list[dict], set[int]]:
         """
         Recover posts stuck at intermediate pipeline stages (spec §11 P4).
@@ -2161,6 +2777,11 @@ class CodeBot:
         ``fandom_gl``) decides which gate fires — wikiru posts use
         ``wikiru_cold_start_baseline``, fandom posts use
         ``fandom_cold_start_baseline``. The bahamut gate is unchanged.
+
+        ``is_cold_start_pockettactics`` applies the same sticky gate to
+        persisted Pocket Tactics posts recovered in Layer 2. Without it,
+        an interrupted first snapshot resumes as ``publish_state='new'``
+        even though the equivalent fresh path is baseline-suppressed.
         """
         # Layer 1: raw_posts → coarse filter
         unprocessed = db.get_unprocessed_raw_posts(limit=200)
@@ -2314,6 +2935,54 @@ class CodeBot:
                         metrics.get("parser_quality_incomplete", 0) + 1
                     )
                     llm_candidates.append(post)
+                elif platform == "pockettactics_gl":
+                    # t_8c82b997 round-5 Blocker 4: Pocket Tactics
+                    # resume Layer 2 must use the deterministic
+                    # parser-primary path (same as fresh Step 5) so a
+                    # healthy PT post does NOT consume LLM quota on
+                    # resume. Pre-fix routed every PT post to LLM in
+                    # resume, silently increasing cost and breaking
+                    # the "zero LLM for healthy PT" contract.
+                    rows = pockettactics_parser.parse_pockettactics_page(
+                        post.get("text", "") or "",
+                        source_url=post.get("url", "") or "",
+                    )
+                    quality = assess_parser_completeness(
+                        platform="pockettactics_gl",
+                        rows=rows,
+                        collector_hint=post,
+                        source_url=post.get("url", "") or "",
+                    )
+                    if quality.reason in (
+                        REASON_COMPLETE,
+                        REASON_NO_HINT,
+                    ):
+                        parser_extractions.extend(
+                            pockettactics_parser.to_extraction_results(
+                                rows, post,
+                            )
+                        )
+                        # t_2fc51d55 / round-5: completion marker so
+                        # the next cycle's
+                        # ``get_coarse_passed_unprocessed()`` skips
+                        # the post. Critical for the fail-closed
+                        # contract — without the marker the same
+                        # healthy PT post would be returned forever.
+                        db.mark_parser_handled(
+                            post.get("id", ""), "pockettactics",
+                        )
+                        continue
+                    logger.warning(
+                        "t_8c82b997 round-5 resume Pocket Tactics "
+                        "parser incomplete for post_id=%s reason=%s; "
+                        "falling back to LLM (no mark_parser_handled). "
+                        "detail=%s",
+                        post.get("id", ""), quality.reason, quality.detail,
+                    )
+                    metrics["parser_quality_incomplete"] = (
+                        metrics.get("parser_quality_incomplete", 0) + 1
+                    )
+                    llm_candidates.append(post)
                 else:
                     llm_candidates.append(post)
             if llm_candidates:
@@ -2376,84 +3045,162 @@ class CodeBot:
                     "extraction); %d code(s) written, LLM not invoked.",
                     len(needing_llm), parser_codes,
                 )
-            for item in all_extracted:
-                if not item.get("has_code"):
-                    continue
-                # t_2b0f061a: cold-start baseline suppression gate. Same
-                # logic as the Step 5 path: when the Bahamut checkpoint
-                # was None at the start of the cycle AND the item came
-                # from a Bahamut synthetic post, tag the extracted code
-                # as publish_state='baseline_suppressed' so it never
-                # enters the publish queue. Posts returned by
-                # get_coarse_passed_unprocessed() carry the full raw_posts
-                # row including ``platform``, so we look up via the
-                # post_id from that table rather than re-querying.
-                #
-                # t_7c3c24b1 B2: extend the same gate to
-                # ``wikiru_jp`` / ``fandom_gl`` posts. Each platform
-                # uses its own reason so the operator can tell
-                # which source's baseline fired. The bahamut
-                # branch is unchanged.
-                item_post_id = item.get("post_id", "")
-                is_bahamut_cold_start = False
-                is_wikiru_cold_start = False
-                is_fandom_cold_start = False
-                item_platform = ""
+            # t_a212d9d6 Fix #1 + #2 + #4: flatten the resume Layer 2
+            # observations, reconcile once globally, then insert
+            # winners. Mirror of the fresh Step 5 logic — without
+            # this, a Bahamut resume observation could silently win
+            # the reconciliation against a later official Facebook
+            # observation because the reconciler was previously
+            # invoked per-item.
+            resume_post_ids = [
+                item.get("post_id", "") for item in all_extracted
+                if item.get("post_id")
+            ]
+            resume_post_context = build_post_context_lookup(
+                resume_post_ids,
+                fallback_raw_posts=list(needing_llm),
+            )
+            resume_observations = _build_observation_rows(
+                all_extracted, resume_post_context,
+            )
+            resume_winners = (
+                reconcile_same_cycle_observations(resume_observations)
+                if resume_observations else []
+            )
+            # Pre-compute cold-start suppression reason for each
+            # post_id seen in the resume batch. Resume Layer 2 only
+            # sees posts the prior cycle crashed on; the same
+            # baseline gate as fresh Step 5 fires per post_id.
+            resume_cold_start: dict[str, str] = {}
+            if is_cold_start_bahamut:
                 for rp in needing_llm:
-                    if rp.get("id") == item_post_id:
-                        item_platform = (rp.get("platform") or "").lower()
-                        break
-                if is_cold_start_bahamut and item_platform == "bahamut":
-                    is_bahamut_cold_start = True
-                elif is_cold_start_wikiru and item_platform == "wikiru_jp":
-                    is_wikiru_cold_start = True
-                elif is_cold_start_fandom and item_platform == "fandom_gl":
-                    is_fandom_cold_start = True
-                # t_7c3c24b1 B2: pick the suppression reason by which
-                # gate fired. Bahamut path keeps the original
-                # reason so existing test_bahamut_cold_start_baseline
-                # assertions remain green.
-                if is_bahamut_cold_start:
-                    suppressed_reason = "bahamut_cold_start_baseline"
-                elif is_wikiru_cold_start:
-                    suppressed_reason = "wikiru_cold_start_baseline"
-                elif is_fandom_cold_start:
-                    suppressed_reason = "fandom_cold_start_baseline"
-                else:
-                    suppressed_reason = None
-                for code_str in item.get("codes_found", []):
+                    if (rp.get("platform") or "").lower() == "bahamut":
+                        resume_cold_start[rp.get("id", "")] = (
+                            "bahamut_cold_start_baseline"
+                        )
+            if is_cold_start_wikiru:
+                for rp in needing_llm:
+                    if (rp.get("platform") or "").lower() == "wikiru_jp":
+                        resume_cold_start[rp.get("id", "")] = (
+                            "wikiru_cold_start_baseline"
+                        )
+            if is_cold_start_fandom:
+                for rp in needing_llm:
+                    if (rp.get("platform") or "").lower() == "fandom_gl":
+                        resume_cold_start[rp.get("id", "")] = (
+                            "fandom_cold_start_baseline"
+                        )
+            if is_cold_start_pockettactics:
+                for rp in needing_llm:
+                    if (
+                        (rp.get("platform") or "").lower()
+                        == "pockettactics_gl"
+                    ):
+                        resume_cold_start[rp.get("id", "")] = (
+                            "pockettactics_cold_start_baseline"
+                        )
+            for winner in resume_winners:
+                code_str = winner.get("code", "")
+                if not code_str:
+                    continue
+                winner_post_id = winner.get("post_id", "")
+                winner_authority = (
+                    resume_post_context.get(winner_post_id, {}).get(
+                        "source_authority"
+                    )
+                    or winner.get("source_authority")
+                    or authority_for_platform("")
+                )
+                item_reward = str(winner.get("reward_description") or "")
+                item_expiry_hint = str(winner.get("expiry_hint") or "")
+                item_source_url = str(winner.get("source_url") or "")
+                suppressed_reason = resume_cold_start.get(winner_post_id)
+                result = db.insert_extracted_code_with_provenance(
+                    post_id=winner_post_id,
+                    code=code_str,
+                    server=winner.get("server", "UNKNOWN"),
+                    source_authority=winner_authority,
+                    reward_description=item_reward,
+                    expiry_hint=item_expiry_hint,
+                    code_in_image=False,
+                    confidence=None,
+                    source_url=item_source_url,
+                    publish_state=(
+                        "baseline_suppressed"
+                        if suppressed_reason is not None else None
+                    ),
+                    publish_suppressed_reason=suppressed_reason,
+                )
+                if result["inserted"]:
+                    metrics["codes_inserted"] = (
+                        metrics.get("codes_inserted", 0) + 1
+                    )
                     if suppressed_reason is not None:
-                        inserted = db.insert_extracted_code(
-                            post_id=item["post_id"],
-                            code=code_str,
-                            server=item.get("server", "UNKNOWN"),
-                            reward_description=item.get("reward_description"),
-                            expiry_hint=item.get("expiry_hint"),
-                            code_in_image=item.get("code_in_image", False),
-                            confidence=item.get("confidence"),
-                            source_url=item.get("source_url"),
-                            publish_state="baseline_suppressed",
-                            publish_suppressed_reason=suppressed_reason,
+                        logger.info(
+                            "  Resume: code BASELINE SUPPRESSED (%s): %s [%s] — "
+                            "first snapshot, not eligible for publish",
+                            suppressed_reason, code_str,
+                            winner.get("server"),
                         )
-                    else:
-                        inserted = db.insert_extracted_code(
-                            post_id=item["post_id"],
-                            code=code_str,
-                            server=item.get("server", "UNKNOWN"),
-                            reward_description=item.get("reward_description"),
-                            expiry_hint=item.get("expiry_hint"),
-                            code_in_image=item.get("code_in_image", False),
-                            confidence=item.get("confidence"),
-                            source_url=item.get("source_url"),
-                        )
-                    if inserted:
-                        metrics["codes_inserted"] = metrics.get("codes_inserted", 0) + 1
-                        if suppressed_reason is not None:
-                            logger.info(
-                                "  Resume: code BASELINE SUPPRESSED (%s): %s [%s] — "
-                                "first snapshot, not eligible for publish",
-                                suppressed_reason, code_str, item.get("server"),
-                            )
+                elif result["provenance_recorded"]:
+                    logger.info(
+                        "  Resume: code %s [%s] already canonicalised; "
+                        "observation recorded as provenance "
+                        "(authority=%s, source_post=%s)",
+                        code_str, winner.get("server"),
+                        winner_authority, winner_post_id,
+                    )
+
+            # Build the set of WINNER OBSERVATION identities to skip.
+            # Each canonical winner is uniquely identified by
+            # ``(code, server, post_id)`` — round-3 fix to avoid
+            # globally skipping a post_id just because it won one code.
+            resume_winner_obs_identities = {
+                (
+                    normalize_code(w.get("code") or ""),
+                    normalize_server(w.get("server") or ""),
+                    w.get("post_id", "") or "",
+                )
+                for w in resume_winners
+            }
+            for obs in resume_observations:
+                obs_post_id = obs.get("post_id", "")
+                if not obs_post_id:
+                    continue
+                code_n = normalize_code(obs.get("code") or "")
+                server_n = normalize_server(obs.get("server") or "")
+                if not code_n or not server_n:
+                    continue
+                if (code_n, server_n, obs_post_id) in resume_winner_obs_identities:
+                    # The canonical row already represents this exact
+                    # observation — skip the duplicate write.
+                    continue
+                code_id = db.get_code_id_by_canonical_identity(
+                    code_n, server_n,
+                )
+                if code_id is None:
+                    continue
+                obs_authority = (
+                    obs.get("source_authority")
+                    or resume_post_context.get(obs_post_id, {}).get(
+                        "source_authority"
+                    )
+                    or authority_for_platform("")
+                )
+                recorded = db.record_code_provenance(
+                    code_id,
+                    source_authority=obs_authority,
+                    post_id=obs_post_id,
+                    post_url=obs.get("source_url") or "",
+                )
+                if recorded:
+                    logger.info(
+                        "  Resume: code %s [%s] loser observation "
+                        "recorded as provenance (authority=%s, "
+                        "source_post=%s)",
+                        code_n, server_n,
+                        obs_authority, obs_post_id,
+                    )
 
         # Layer 3: extracted but unpublished → publisher
         # Per t_fcd26825: route through the same cross-server composite path
@@ -2763,8 +3510,19 @@ class CodeBot:
         source is intentionally disabled, not failing), and returns
         ``([], None)``. The collector is NOT called; no exception is
         raised; no ``bahamut_source_unavailable`` tag is appended.
+
+        Round-3: ``_load_bahamut_checkpoint`` sets a corruption marker
+        on the checkpoint dict when the persisted ``cursor_json`` is
+        truncated, invalid JSON, or decoded to a non-dict top-level.
+        We must NOT forward a corrupted checkpoint to the collector
+        (that path used to silently reinterpret the broken row as a
+        legacy alias and overwrite the original bytes on the next
+        save). Instead we flip ``_bahamut_ok`` to False, surface a
+        diagnostic, leave the stored bytes untouched, and return
+        ``([], None)`` so the checkpoint is not advanced.
         """
         self._bahamut_ok = False
+        self._bahamut_error = None
         if not config.ENABLE_BAHAMUT:
             # t_7c3c24b1 B1: source intentionally disabled by env
             # flag. Treat as a healthy empty result; do NOT call
@@ -2773,15 +3531,35 @@ class CodeBot:
             logger.info("Bahamut disabled by env (ENABLE_BAHAMUT=false)")
             self._bahamut_ok = True
             return [], None
+        if isinstance(checkpoint, dict) and checkpoint.get("_bahamut_cursor_corrupted"):
+            self._bahamut_error = (
+                f"cursor_corrupted:{checkpoint.get('_bahamut_cursor_reason')}"
+            )
+            logger.warning(
+                "Bahamut cursor_json is corrupted (%s) — fail-closed; "
+                "prior checkpoint bytes preserved untouched",
+                self._bahamut_error,
+            )
+            return [], None
         try:
             posts, update = self.bahamut_collector.fetch_recent_posts(checkpoint=checkpoint)
             if not isinstance(posts, list):
-                logger.warning("Bahamut collector returned %s — treating as empty", type(posts).__name__)
+                self._bahamut_error = (
+                    "invalid_return_type:" + type(posts).__name__
+                )
+                logger.warning(
+                    "Bahamut collector returned %s — fail-closed; prior checkpoint preserved",
+                    type(posts).__name__,
+                )
                 return [], None
             self._bahamut_ok = True
             return posts, update
         except Exception as exc:
-            logger.warning("Bahamut collector failed: %s — treating as empty", exc)
+            self._bahamut_error = f"{type(exc).__name__}:{exc}"
+            logger.warning(
+                "Bahamut collector failed: %s — fail-closed; prior checkpoint preserved",
+                self._bahamut_error,
+            )
             return [], None
 
     # ── t_80117418: Wikiru / Fandom 兩條「補充來源」的 collector wrapper ───────
@@ -2863,6 +3641,60 @@ class CodeBot:
             return posts, update
         except Exception as exc:
             logger.warning("Fandom GL collector failed: %s — treating as empty", exc)
+            return [], None
+
+    # t_e99d6284: Pocket Tactics GL 6th source wrapper. Same shape as
+    # ``_collect_wikiru`` / ``_collect_fandom`` — per-source enable flag
+    # short-circuit, fail-closed on collector exceptions, healthy-empty
+    # on structural drift (the collector raises ``ValueError`` when the
+    # parser window is drifted; we keep ``_pockettactics_ok = False`` so
+    # the source is marked unavailable but the cycle continues).
+    def _collect_pockettactics(self, checkpoint: dict | None) -> tuple[list[dict], dict | None]:
+        """Fetch Pocket Tactics GL ``Reverse: 1999 codes`` page.
+
+        Per-source enable flag (t_7c3c24b1 B1, extended by t_e99d6284):
+        when ``config.ENABLE_POCKETTACTICS`` is False the wrapper
+        short-circuits to a healthy empty result, sets
+        ``_pockettactics_ok = True`` (the source is intentionally
+        disabled, not failing), and returns ``([], None)``. The collector
+        is NOT called; no exception is raised; no
+        ``pockettactics_source_unavailable`` tag is appended.
+        """
+        self._pockettactics_ok = False
+        if not config.ENABLE_POCKETTACTICS:
+            logger.info(
+                "Pocket Tactics GL disabled by env (ENABLE_POCKETTACTICS=false)"
+            )
+            self._pockettactics_ok = True
+            return [], None
+        try:
+            posts, update = self.pockettactics_collector.fetch_recent_posts(
+                checkpoint=checkpoint
+            )
+            if not isinstance(posts, list):
+                logger.warning(
+                    "Pocket Tactics GL collector returned %s — treating as empty",
+                    type(posts).__name__,
+                )
+                return [], None
+            self._pockettactics_ok = True
+            return posts, update
+        except ValueError as exc:
+            # Structural drift from the collector — parser window
+            # missing anchor / truncated </ul>. Treat as source
+            # unavailable (fail-closed) and let the cycle continue
+            # with the other sources.
+            logger.warning(
+                "Pocket Tactics GL structural drift: %s — "
+                "marking source unavailable, continuing cycle",
+                exc,
+            )
+            return [], None
+        except Exception as exc:
+            logger.warning(
+                "Pocket Tactics GL collector failed: %s — treating as empty",
+                exc,
+            )
             return [], None
 
     def run_startup_health_check(self) -> dict:

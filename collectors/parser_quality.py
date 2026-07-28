@@ -106,6 +106,7 @@ REASON_FANDOM_EMPTY_AGAINST_HINT = "fandom_empty_against_hint"
 REASON_FANDOM_ACTIVE_COUNT_MISMATCH = "fandom_active_count_mismatch"
 REASON_FANDOM_EXPIRED_COUNT_MISMATCH = "fandom_expired_count_mismatch"
 REASON_FANDOM_ALL_EXPIRED_LEGITIMATE = "fandom_all_expired_legitimate"
+REASON_POCKETTACTICS_ROW_COUNT_MISMATCH = "pockettactics_row_count_mismatch"
 
 
 class ParserQualityResult(NamedTuple):
@@ -221,6 +222,43 @@ def assess_parser_completeness(
                     reason=REASON_FANDOM_EMPTY_AGAINST_HINT,
                     detail=detail,
                 )
+        elif platform == "pockettactics_gl":
+            # t_a212d9d6 Fix #5: Pocket Tactics hint divergence.
+            # The collector's ``_pockettactics_parser_rows`` hint
+            # reports the number of active rows the collector's
+            # parser produced. If the main.py re-parse returns 0
+            # rows against a non-zero hint, the post body in
+            # ``collector_hint`` has drifted from the live page
+            # (the previous shape emitted plain-text which the
+            # parser could not re-parse — that regression is now
+            # fixed by emitting the original HTML). Either way,
+            # refuse to mark parser-handled and fall back to LLM
+            # so a missing row doesn't silently bypass extraction.
+            hint = collector_hint or {}
+            try:
+                hint_count_i = (
+                    int(hint["_pockettactics_parser_rows"])
+                    if hint.get("_pockettactics_parser_rows") is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                hint_count_i = None
+            if hint_count_i is not None and hint_count_i > 0:
+                detail = (
+                    f"Pocket Tactics parser returned 0 rows but "
+                    f"collector hint said {hint_count_i}; source_url="
+                    f"{source_url!r}"
+                )
+                logger.warning(
+                    "t_a212d9d6 completeness guard fired: %s; "
+                    "falling back to LLM (no mark_parser_handled).",
+                    detail,
+                )
+                return ParserQualityResult(
+                    complete=False,
+                    reason=REASON_POCKETTACTICS_ROW_COUNT_MISMATCH,
+                    detail=detail,
+                )
         return ParserQualityResult(
             complete=False,
             reason=REASON_EMPTY,
@@ -230,7 +268,7 @@ def assess_parser_completeness(
     # 2. Non-Wikiru / non-Fandom platform: nothing to assert — keep
     #    the legacy "non-empty rows ⇒ short-circuit" behaviour for
     #    any future parser-added platform.
-    if platform not in ("wikiru_jp", "fandom_gl"):
+    if platform not in ("wikiru_jp", "fandom_gl", "pockettactics_gl"):
         return ParserQualityResult(
             complete=True,
             reason=REASON_COMPLETE,
@@ -285,7 +323,67 @@ def assess_parser_completeness(
             ),
         )
 
+    # platform == "pockettactics_gl" (t_a212d9d6 Fix #5)
+    if platform == "pockettactics_gl":
+        pt_hint_count = hint.get("_pockettactics_parser_rows")
+        if pt_hint_count is None:
+            # Resume / legacy / no-hint path: do not gate.
+            return ParserQualityResult(
+                complete=True,
+                reason=REASON_NO_HINT,
+                detail=(
+                    "no _pockettactics_parser_rows hint; legacy "
+                    "short-circuit"
+                ),
+            )
+        try:
+            pt_hint_int = int(pt_hint_count)
+        except (TypeError, ValueError):
+            return ParserQualityResult(
+                complete=True,
+                reason=REASON_NO_HINT,
+                detail=(
+                    f"unparseable _pockettactics_parser_rows hint "
+                    f"{pt_hint_count!r}; legacy short-circuit"
+                ),
+            )
+        if len(rows) != pt_hint_int:
+            detail = (
+                f"Pocket Tactics parser returned {len(rows)} rows but "
+                f"collector hint said {pt_hint_int}; source_url="
+                f"{source_url!r}"
+            )
+            logger.warning(
+                "t_a212d9d6 completeness guard fired: %s; "
+                "falling back to LLM (no mark_parser_handled).",
+                detail,
+            )
+            return ParserQualityResult(
+                complete=False,
+                reason=REASON_POCKETTACTICS_ROW_COUNT_MISMATCH,
+                detail=detail,
+            )
+        return ParserQualityResult(
+            complete=True,
+            reason=REASON_COMPLETE,
+            detail=(
+                f"Pocket Tactics parser rows match hint ({pt_hint_int}); "
+                "fast path"
+            ),
+        )
+
     # platform == "fandom_gl"
+    if platform != "fandom_gl":
+        # Defensive: should be unreachable because the early-return
+        # above blocks unknown platforms.
+        return ParserQualityResult(
+            complete=True,
+            reason=REASON_COMPLETE,
+            detail=(
+                f"platform={platform!r} — reached tail branch, no "
+                "completeness guard wired"
+            ),
+        )
     active_hint = hint.get("_fandom_active_rows")
     expired_hint = hint.get("_fandom_expired_rows")
     parsed_active, parsed_expired = _split_fandom_status(rows)
@@ -411,4 +509,5 @@ __all__ = [
     "REASON_FANDOM_ACTIVE_COUNT_MISMATCH",
     "REASON_FANDOM_EXPIRED_COUNT_MISMATCH",
     "REASON_FANDOM_ALL_EXPIRED_LEGITIMATE",
+    "REASON_POCKETTACTICS_ROW_COUNT_MISMATCH",
 ]

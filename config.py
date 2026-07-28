@@ -146,7 +146,24 @@ BAHAMUT_THREAD_URL = os.getenv(
     "https://forum.gamer.com.tw/C.php?bsn=75028&snA=2034",
 )
 BAHAMUT_REQUEST_TIMEOUT_SECONDS = int(os.getenv("BAHAMUT_REQUEST_TIMEOUT_SECONDS", "30"))
-# Per-source enable flag — see ``ENABLE_TWITTER`` for the full contract.
+# Provider boundary for the fixed first-floor collector. ``jina_reader`` is
+# the deploy default; ``desktop_html`` remains available as an immediate
+# rollback path for operators. Both are public, credential-free endpoints.
+BAHAMUT_JINA_READER_BASE_URL = os.getenv(
+    "BAHAMUT_JINA_READER_BASE_URL", "https://r.jina.ai"
+)
+BAHAMUT_JINA_MAX_BODY_BYTES = int(os.getenv("BAHAMUT_JINA_MAX_BODY_BYTES", "1048576"))
+BAHAMUT_FETCH_PROVIDER = os.getenv("BAHAMUT_FETCH_PROVIDER", "jina_reader").strip().lower()
+# Raw HTML Co route is the primary Jina transport; desktop_html remains rollback.
+# t_e95ce493: Bahamut fixed-thread ingestion is RESTORED via the verified
+# Jina Reader path. The Doctor's goal is to bring the fixed first-floor
+# code list back into production; the desktop / mobile upstreams still
+# return 403 challenge pages, but ``jina_reader`` is the credential-free
+# provider proven against the canonical first-floor
+# (#post_13937 article#cf13937). Default ``True`` so a fresh deploy with
+# no env file at all exercises the verified path. Operators can still
+# flip to ``ENABLE_BAHAMUT=false`` to skip the source entirely, or
+# ``BAHAMUT_FETCH_PROVIDER=desktop_html`` for the legacy parser rollback.
 ENABLE_BAHAMUT = env_flag("ENABLE_BAHAMUT", default=True)
 
 # ── Wikiru JP collector (t_89f6418c) ────────────────────────────────────────
@@ -300,6 +317,27 @@ FACEBOOK_ACCOUNT_LABEL = os.getenv("FACEBOOK_ACCOUNT_LABEL", "Reverse1999_TW_Fac
 FACEBOOK_MIN_ITEMS_HEALTHY = int(os.getenv("FACEBOOK_MIN_ITEMS_HEALTHY", "1"))
 # Per-source enable flag — see ``ENABLE_TWITTER`` for the full contract.
 ENABLE_FACEBOOK = env_flag("ENABLE_FACEBOOK", default=True)
+
+# ── Pocket Tactics GL collector (t_e99d6284) ─────────────────────────────────
+# Pocket Tactics is the GL attributable-guide source selected by the
+# Bahamut-replacement investigation. The default URL is public; the
+# collector is a no-op when ``ENABLE_POCKETTACTICS`` is set to a falsy
+# value (see the per-source enable contract documented on ``ENABLE_TWITTER``).
+POCKETTACTICS_URL = os.getenv(
+    "POCKETTACTICS_URL",
+    "https://www.pockettactics.com/reverse-1999/codes",
+)
+POCKETTACTICS_REQUEST_TIMEOUT_SECONDS = float(
+    os.getenv("POCKETTACTICS_REQUEST_TIMEOUT_SECONDS", "30")
+)
+# Per-source enable flag — when set to a falsy value
+# (``false``/``0``/``no``/``off``, case-insensitive) the corresponding
+# ``_collect_pockettactics`` wrapper in ``main.py`` short-circuits to a
+# healthy-empty result (no collector call, no exception, no
+# ``pockettactics_source_unavailable`` tag appended). Default ``True``
+# so a fresh deploy with no env file at all gets the replacement
+# source on by default.
+ENABLE_POCKETTACTICS = env_flag("ENABLE_POCKETTACTICS", default=True)
 
 # ── Server tag mapping for display ────────────────────────────────────────────
 SERVER_TAGS = {

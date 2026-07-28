@@ -90,6 +90,83 @@ def init_db():
         ddl="ALTER TABLE extracted_codes ADD COLUMN publish_suppressed_reason TEXT NULL",
     )
 
+    # ── t_a212d9d6 Fix #3 + Fix #4: idempotent migrations for the
+    # NOCASE unique index and the new ``extracted_code_provenance``
+    # table. Fresh DBs already have them (schema.sql runs CREATE TABLE
+    # / CREATE UNIQUE INDEX IF NOT EXISTS); legacy DBs need explicit
+    # index rebuild + table creation.
+    #
+    # ORDER MATTERS: the ``extracted_code_provenance`` table MUST exist
+    # before the legacy NOCASE migration runs, because the migration
+    # records loser rows as provenance inserts (round-3 fix for
+    # t_b9320ff3). The pre-fix ordering was opposite — table creation
+    # followed the index rebuild — which is fine for fresh DBs (no
+    # collisions → no provenance writes) but breaks atomicity for legacy
+    # DBs (the migration would fail with "no such table" if it tried to
+    # insert provenance rows).
+    _ensure_table(
+        conn,
+        table="extracted_code_provenance",
+        ddl="""
+        CREATE TABLE IF NOT EXISTS extracted_code_provenance (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code_id INTEGER NOT NULL REFERENCES extracted_codes(id),
+            source_authority TEXT NOT NULL,
+            post_id TEXT NOT NULL,
+            post_url TEXT,
+            observed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(code_id, post_id)
+        )
+        """,
+    )
+    _ensure_index(
+        conn,
+        table="extracted_code_provenance",
+        index_name="idx_provenance_code_id",
+        columns=("code_id",),
+    )
+    _ensure_index(
+        conn,
+        table="extracted_code_provenance",
+        index_name="idx_provenance_authority",
+        columns=("source_authority",),
+    )
+
+    # ── t_b9320ff3 round-3: atomic legacy NOCASE migration ─────────────
+    # Wrap the collision reconciliation + index rebuild in a single
+    # transaction so a partial state is impossible. If the legacy
+    # index rebuild fails (e.g. due to an unexpected schema state) the
+    # whole transaction rolls back and ``init_db()`` re-raises so the
+    # operator can inspect the cause.
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        migration_stats = _ensure_unique_index_nocase(
+            conn,
+            table="extracted_codes",
+            index_name="idx_code_server",
+            columns=("code", "server"),
+        )
+        if migration_stats.get("collisions_found"):
+            logger.info(
+                "Legacy NOCASE migration reconciled %d collision group(s); "
+                "%d loser row(s) deleted, %d provenance row(s) recorded, "
+                "%d winner row(s) merged.",
+                migration_stats["collisions_found"],
+                migration_stats["loser_rows_deleted"],
+                migration_stats["loser_provenance_recorded"],
+                migration_stats["winners_merged"],
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        # Roll back to the pre-migration state so a failed upgrade
+        # never leaves the DB half-migrated. Re-raise so init_db()
+        # propagates the real error to the caller.
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.OperationalError:  # pragma: no cover
+            pass
+        raise
+
     conn.commit()
     conn.close()
 
@@ -112,6 +189,778 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) 
         # Surface unexpected errors but treat "duplicate column" as benign.
         if "duplicate column" not in str(exc).lower():
             raise
+
+
+def _ensure_table(conn: sqlite3.Connection, table: str, ddl: str) -> None:
+    """Idempotently create ``table`` if it does not exist.
+
+    SQLite has no ``CREATE TABLE IF NOT EXISTS`` failure mode we care
+    about — the DDL already contains ``IF NOT EXISTS`` — so we just
+    execute it. Belt-and-suspenders: wrap in try/except so a partial
+    init / pre-existing state never raises.
+    """
+    try:
+        conn.execute(ddl)
+    except sqlite3.OperationalError as exc:  # pragma: no cover — race / leftover
+        if "already exists" not in str(exc).lower():
+            raise
+
+
+def _ensure_index(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    index_name: str,
+    columns: tuple[str, ...],
+) -> None:
+    """Idempotently create a non-unique index on ``table``.
+
+    SQLite has no ``CREATE INDEX IF NOT EXISTS`` failure mode we care
+    about — the DDL already contains ``IF NOT EXISTS`` — so we just
+    execute it.
+    """
+    cols = ", ".join(columns)
+    ddl = f"CREATE INDEX IF NOT EXISTS {index_name} ON {table}({cols})"
+    try:
+        conn.execute(ddl)
+    except sqlite3.OperationalError as exc:  # pragma: no cover — race / leftover
+        if "already exists" not in str(exc).lower():
+            raise
+
+
+# ── t_b9320ff3 round-3: legacy NOCASE migration collision reconciliation ────
+# Pre-fix (t_a212d9d6) the migration path was:
+#   DROP INDEX idx_code_server;  (legacy BINARY)
+#   CREATE UNIQUE INDEX idx_code_server ON extracted_codes(code COLLATE NOCASE, server COLLATE NOCASE);
+# This blows up with ``IntegrityError: UNIQUE constraint failed`` whenever a
+# legacy DB legitimately contains case variants such as ``UP9VYKDG/TW`` and
+# ``up9vykdg/tw``. The migration must NOT leave a half-built DB and must NOT
+# silently drop rows; it must reconcile each collision into a single
+# deterministic canonical row and record the loser as durable provenance so
+# no observation evidence is lost.
+#
+# Design:
+#   1. Inspect the existing index. If it is already COLLATE NOCASE the
+#      migration is a no-op (fresh DB or already-migrated DB).
+#   2. Before dropping the old BINARY index, find all collision groups in
+#      ``extracted_codes`` keyed by ``(LOWER(code), LOWER(server))``.
+#      Each group is reconciled into one canonical row + N-1 provenance rows.
+#      This must happen WHILE the BINARY index still exists so the legacy
+#      insert path keeps working — the merge is UPDATE / DELETE on the
+#      existing rows, not fresh INSERTs that the new index would block.
+#   3. For each collision group:
+#      - Pick the canonical row by trusted raw-post authority (via
+#        ``raw_posts.platform``); tiebreaker: lowest ``id``.
+#      - Merge the winner's nullable metadata with the loser's: prefer the
+#        WINNER's non-empty values for ``reward_description``,
+#        ``source_url``, ``expiry_hint``, ``expiry_parsed`` (we only fill
+#        blanks; we never overwrite a non-blank winner field with a loser's
+#        value — the higher-authority row is the source of truth).
+#      - For ``published`` / ``published_at``: union semantics — once any
+#        observation was published, the merged row stays published, and
+#        ``published_at`` is the earliest non-null value (publish happened
+#        first → preserve that timestamp for audit).
+#      - For ``publish_state`` / ``publish_suppressed_reason``: prefer the
+#        WINNER's values (lower-authority suppression must not lift to
+#        publishable, higher-authority suppression must not be removed by
+#        a loser row).
+#   4. Record each loser row's ``(post_id, platform-derived authority)``
+#      in ``extracted_code_provenance`` so multi-source evidence is
+#      durable. The table's UNIQUE(code_id, post_id) makes this idempotent.
+#   5. Delete the loser rows.
+#   6. Drop the legacy index and create the NOCASE one. CREATE UNIQUE INDEX
+#      succeeds because the collisions have already been removed.
+#   7. The whole sequence runs inside a single ``BEGIN ... COMMIT`` (or
+#      ``ROLLBACK`` on any exception) so a partial state is impossible.
+#
+# Idempotency:
+#   - Fresh DB: legacy index never existed, no collisions → quick exit.
+#   - Already-migrated DB: ``index_exists and has_nocase`` → skip.
+#   - Half-migrated DB (legacy index dropped, NOCASE index failed in a prior
+#     crash): the ``has_nocase`` check + collision scan still run because
+#     the legacy index may already be absent. The collision scan /
+#     reconcile still produces the correct canonical set; the final
+#     ``CREATE UNIQUE INDEX`` is idempotent on a re-run because collisions
+#     are already gone.
+
+
+def _index_is_already_nocase(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    index_name: str,
+    columns: tuple[str, ...],
+) -> bool:
+    """Return True when ``index_name`` exists and is already NOCASE on all
+    ``columns``. Used by the migration to short-circuit when no rebuild is
+    required.
+    """
+    try:
+        cur = conn.execute(f"PRAGMA index_list({table})")
+        for row in cur.fetchall():
+            # row[1] = name, row[2] = unique flag
+            if row[1] != index_name:
+                continue
+            cols = conn.execute(
+                f"PRAGMA index_xinfo({index_name})"
+            ).fetchall()
+            # cols[i]: (seqno, cid, name, desc, coll, ...)
+            nocase_cols = sum(
+                1 for c in cols
+                if c[1] in columns and (c[4] or "").upper() == "NOCASE"
+            )
+            return nocase_cols == len(columns)
+    except sqlite3.OperationalError:
+        pass
+    return False
+
+
+def _find_legacy_case_collisions(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    columns: tuple[str, ...],
+) -> list[list[int]]:
+    """Return groups of ``extracted_codes.id`` whose case-folded
+    ``(code, server)`` collides with at least one other row.
+
+    Each group has length >= 2. The migration reconciles each group into
+    one canonical row.
+    """
+    if not columns == ("code", "server") or table != "extracted_codes":
+        # Defensive: this helper is written for the extracted_codes
+        # ``(code, server)`` migration specifically.
+        return []
+    rows = conn.execute(
+        f"""
+        SELECT id, code, server
+        FROM {table}
+        ORDER BY code COLLATE NOCASE, server COLLATE NOCASE, id
+        """
+    ).fetchall()
+    groups: list[list[int]] = []
+    current: list[tuple[int, str, str]] = []
+    for r in rows:
+        rid, code, server = r[0], r[1], r[2]
+        key = (code.lower(), server.lower())
+        if current and (current[-1][1].lower(), current[-1][2].lower()) == key:
+            current.append((rid, code, server))
+        else:
+            if len(current) >= 2:
+                groups.append([rid for rid, _, _ in current])
+            current = [(rid, code, server)]
+    if len(current) >= 2:
+        groups.append([rid for rid, _, _ in current])
+    return groups
+
+
+def _authority_rank_for_post(conn: sqlite3.Connection, post_id: str) -> int:
+    """Return the closed-ladder rank for ``post_id`` based on its
+    ``raw_posts.platform`` value. Missing posts get the worst rank so they
+    never win the canonical selection.
+    """
+    # Local import: ``collectors.source_authority`` is the closed-ladder
+    # source of truth (see t_e99d6284). Avoid a hard module-level
+    # dependency on the package so storage.db remains usable in tests that
+    # stub collectors away.
+    try:
+        from collectors.source_authority import (
+            authority_for_platform,
+            rank_for_authority,
+        )
+    except Exception:  # pragma: no cover — collectors not in sys.path
+        return 999
+    row = conn.execute(
+        "SELECT platform FROM raw_posts WHERE id = ?", (post_id,),
+    ).fetchone()
+    platform = (row[0] if row else "") or ""
+    return rank_for_authority(authority_for_platform(platform))
+
+
+def _merge_winner_with_loser(
+    winner: dict,
+    loser: dict,
+    *,
+    winner_authority_rank: int,
+    loser_authority_rank: int,
+) -> dict:
+    """Return the merged winner row.
+
+    Winner is never overwritten by a loser for non-empty fields. The
+    publish_state / publish_suppressed_reason / published / published_at
+    fields use union semantics described in the migration design note.
+    """
+    merged = dict(winner)
+    # reward_description / source_url: prefer winner's non-empty value
+    # (winner keeps its own fields verbatim; loser fills a blank only).
+    for col in ("reward_description", "source_url"):
+        w_val = (merged.get(col) or "").strip()
+        l_val = (loser.get(col) or "").strip()
+        if not w_val and l_val:
+            merged[col] = loser[col]
+    # expiry pair: treat hint + parsed as ONE coherent observation
+    # (t_8c82b997 round-5 Blocker 2). Combining winner expiry_hint
+    # with loser expiry_parsed (or vice versa) constructs a
+    # cross-source pair that never existed in either source —
+    # e.g. official {hint=2026/07/19, parsed=NULL} paired with
+    # Bahamut {hint=2027/12/31, parsed=2027-12-31} would yield
+    # {hint=2026/07/19, parsed=2027-12-31}, an impossible
+    # observation that keeps the code in the publish queue past
+    # the real official expiry. Source-safe rule: a field is filled
+    # from the loser ONLY when the winner has neither expiry field;
+    # if the winner has any expiry data, the loser's expiry is
+    # dropped silently (its observation evidence lives in
+    # ``extracted_code_provenance.post_id``).
+    w_hint = (merged.get("expiry_hint") or "").strip()
+    l_hint = (loser.get("expiry_hint") or "").strip()
+    w_parsed = winner.get("expiry_parsed")
+    l_parsed = loser.get("expiry_parsed")
+    winner_has_any_expiry = bool(w_hint) or bool(w_parsed)
+    loser_has_any_expiry = bool(l_hint) or bool(l_parsed)
+    if winner_has_any_expiry:
+        # winner's expiry pair wins verbatim; loser expiry is
+        # intentionally discarded (no cross-source merge).
+        if not w_hint and l_hint:
+            # Edge case: winner has parsed but no hint AND loser has
+            # the matching hint. This is still a cross-source merge
+            # (parsed comes from winner, hint from loser), so we
+            # drop the loser's hint to preserve coherence. The
+            # operator who needs the hint can recover it from
+            # provenance.
+            pass
+        if not w_parsed and l_parsed:
+            # Same edge case: winner has hint but no parsed, loser
+            # has parsed. Drop the loser's parsed.
+            pass
+    else:
+        # winner has no expiry data — fall back to loser's pair as
+        # one unit. If loser has any expiry info, take it
+        # verbatim (both hint and parsed together, no mixing with
+        # any winner data because winner has none).
+        if loser_has_any_expiry:
+            merged["expiry_hint"] = loser.get("expiry_hint")
+            merged["expiry_parsed"] = loser.get("expiry_parsed")
+    # published: union (any true → true).
+    if bool(winner.get("published")) or bool(loser.get("published")):
+        merged["published"] = 1
+    # published_at: earliest non-null (preserve the first publish
+    # timestamp for audit; never overwrite a winner's existing timestamp
+    # with a loser's earlier/later one).
+    w_pub_at = winner.get("published_at")
+    l_pub_at = loser.get("published_at")
+    if w_pub_at and l_pub_at:
+        merged["published_at"] = min(w_pub_at, l_pub_at)
+    elif l_pub_at and not w_pub_at:
+        merged["published_at"] = l_pub_at
+    # publish_state / publish_suppressed_reason: prefer the winner's
+    # value. A loser's lower-authority suppression must NOT lift the
+    # merged row back to 'new', and a loser's 'new' must NOT undo the
+    # winner's suppression.
+    return merged
+
+
+def _reconcile_legacy_case_collisions_and_rebuild_index(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    index_name: str,
+    columns: tuple[str, ...],
+) -> dict:
+    """Reconcile legacy case collisions and rebuild the unique index as
+    NOCASE. Returns a small stats dict for the migration log line.
+
+    See the design note above for the full contract. Atomic: all-or-nothing
+    via the surrounding transaction.
+    """
+    stats = {
+        "collisions_found": 0,
+        "loser_rows_deleted": 0,
+        "loser_provenance_recorded": 0,
+        "winners_merged": 0,
+        "index_rebuilt": False,
+    }
+    if not _find_legacy_case_collisions(conn, table=table, columns=columns) and \
+            _index_is_already_nocase(
+                conn, table=table, index_name=index_name, columns=columns,
+            ):
+        return stats  # Fresh / already-migrated DB: no work.
+
+    # 1. Detect collision groups (must run BEFORE we drop the legacy
+    #    index because we need the old BINARY layout intact to safely
+    #    DELETE rows in the merge step).
+    groups = _find_legacy_case_collisions(
+        conn, table=table, columns=columns,
+    )
+    stats["collisions_found"] = len(groups)
+
+    if groups:
+        logger.info(
+            "Legacy NOCASE migration: detected %d case-collision group(s); "
+            "reconciling each into one canonical row + N-1 provenance rows.",
+            len(groups),
+        )
+
+    for group_ids in groups:
+        # Load full row dicts in id order so the tiebreaker is
+        # deterministic: lowest id wins when authorities tie.
+        placeholders = ",".join("?" for _ in group_ids)
+        rows = conn.execute(
+            f"SELECT * FROM {table} WHERE id IN ({placeholders})",
+            group_ids,
+        ).fetchall()
+        rows = [dict(r) for r in rows]
+        # Sort: highest authority first, then lowest id. The rank
+        # helper reads raw_posts.platform via a DB query — call it once
+        # per row.
+        def _key(r):
+            return (
+                _authority_rank_for_post(conn, r["post_id"]),
+                r["id"],
+            )
+        rows.sort(key=_key)
+        winner = rows[0]
+        losers = rows[1:]
+        # Merge each loser into the winner.
+        winner_rank = _authority_rank_for_post(conn, winner["post_id"])
+        for loser in losers:
+            loser_rank = _authority_rank_for_post(conn, loser["post_id"])
+            merged = _merge_winner_with_loser(
+                winner, loser,
+                winner_authority_rank=winner_rank,
+                loser_authority_rank=loser_rank,
+            )
+            winner = merged
+            stats["winners_merged"] += 1
+        # Apply the merged winner back to the row. Preserve the
+        # winner's id (so all provenance references to it stay valid).
+        conn.execute(
+            """
+            UPDATE extracted_codes SET
+                reward_description = ?,
+                expiry_hint = ?,
+                expiry_parsed = ?,
+                source_url = ?,
+                published = ?,
+                published_at = ?
+            WHERE id = ?
+            """,
+            (
+                winner.get("reward_description"),
+                winner.get("expiry_hint"),
+                winner.get("expiry_parsed"),
+                winner.get("source_url"),
+                int(bool(winner.get("published"))),
+                winner.get("published_at"),
+                winner["id"],
+            ),
+        )
+        # Record each loser as durable provenance.
+        for loser in losers:
+            try:
+                authority_rank = _authority_rank_for_post(
+                    conn, loser["post_id"],
+                )
+            except Exception:  # pragma: no cover — defensive
+                authority_rank = 999
+            # Translate rank → authority label so the provenance row is
+            # human-readable in audit queries.
+            try:
+                from collectors.source_authority import (
+                    authority_for_platform,
+                )
+            except Exception:  # pragma: no cover
+                authority = "bahamut"
+            else:
+                row = conn.execute(
+                    "SELECT platform FROM raw_posts WHERE id = ?",
+                    (loser["post_id"],),
+                ).fetchone()
+                platform = (row[0] if row else "") or ""
+                authority = authority_for_platform(platform)
+            # Read the loser's source_url from raw_posts (the extracted_codes
+            # row's source_url may be NULL for a Bahamut row whose url
+            # was originally empty; the raw_posts row carries the actual
+            # link).
+            post_row = conn.execute(
+                "SELECT url FROM raw_posts WHERE id = ?",
+                (loser["post_id"],),
+            ).fetchone()
+            post_url = (post_row[0] if post_row else "") or loser.get("source_url")
+            # t_8c82b997 round-5 Blocker 1: deterministic metadata merge
+            # for duplicate (winner_code_id, post_id) provenance rows.
+            # Pre-fix logic used ``INSERT OR IGNORE`` which silently
+            # dropped the loser-side stronger authority / non-empty URL
+            # / earlier observed_at. The fix is split into two SQL
+            # statements:
+            #
+            #   1. ``INSERT OR IGNORE`` with ``observed_at`` included so
+            #      a fresh row preserves the loser-side observed_at
+            #      when present (re-parenting) or CURRENT_TIMESTAMP
+            #      (first write).
+            #   2. If the row already existed, an UPDATE that merges
+            #      stronger authority / non-empty URL / earlier
+            #      observed_at — the deterministic merge rules live in
+            #      Python so we keep full control over the authority
+            #      ladder rank lookup.
+            #
+            # observed_at is preserved on first write by including it
+            # in the column list. We read the loser's observed_at via a
+            # SELECT inside the same statement and fall back to
+            # CURRENT_TIMESTAMP when no prior row exists.
+            try:
+                # Compute the loser's authority_rank for the merge.
+                try:
+                    loser_authority_rank = _authority_rank_for_post(
+                        conn, loser["post_id"],
+                    )
+                except Exception:  # pragma: no cover — defensive
+                    loser_authority_rank = 999
+                # Step 1: try to insert. observed_at is read from any
+                # prior loser-side provenance row (this preserves the
+                # original observed_at during re-parenting) or
+                # defaulted to CURRENT_TIMESTAMP.
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO extracted_code_provenance
+                        (code_id, source_authority, post_id, post_url,
+                         observed_at)
+                    VALUES (?, ?, ?, ?, COALESCE(
+                        (SELECT observed_at FROM extracted_code_provenance
+                            WHERE code_id = ? AND post_id = ?),
+                        CURRENT_TIMESTAMP))
+                    """,
+                    (
+                        int(winner["id"]),
+                        str(authority),
+                        str(loser["post_id"]),
+                        post_url,
+                        # observed_at source: try to read it from the
+                        # existing loser-side provenance row first
+                        # (this preserves history during re-parenting);
+                        # COALESCE handles the no-prior-row case.
+                        int(loser["id"]),
+                        str(loser["post_id"]),
+                    ),
+                )
+                # Step 2: deterministic merge for any pre-existing
+                # row. We use Python-side rank lookups so the merge
+                # rules are unambiguous: stronger authority wins, the
+                # first non-empty URL wins, the earliest observed_at
+                # wins. This runs unconditionally because the cost is
+                # one SELECT + (rarely) one UPDATE; correctness trumps
+                # micro-optimisation here.
+                existing_row = conn.execute(
+                    "SELECT id, source_authority, post_url, observed_at "
+                    "FROM extracted_code_provenance "
+                    "WHERE code_id = ? AND post_id = ?",
+                    (int(winner["id"]), str(loser["post_id"])),
+                ).fetchone()
+                if existing_row is not None:
+                    existing_authority = existing_row["source_authority"]
+                    existing_url = existing_row["post_url"] or ""
+                    existing_observed = existing_row["observed_at"]
+                    # Merge authority: keep the strongest (lowest
+                    # rank). The lookup mirrors
+                    # ``collectors.source_authority.rank_for_authority``
+                    # so we don't depend on the collectors package.
+                    try:
+                        from collectors.source_authority import (
+                            rank_for_authority as _rank_for_authority,
+                        )
+                    except Exception:  # pragma: no cover — defensive
+                        _rank_for_authority = lambda a: (
+                            1 if a == "official" else
+                            2 if a == "public_wiki" else
+                            3 if a == "attributable_guide" else
+                            4 if a == "bahamut" else 999
+                        )
+                    existing_rank = _rank_for_authority(existing_authority)
+                    # If equal, keep the existing row's authority
+                    # (deterministic no-op); otherwise pick the
+                    # stronger one.
+                    if loser_authority_rank < existing_rank:
+                        merged_authority = str(authority)
+                    else:
+                        merged_authority = existing_authority
+                    # Merge post_url: existing wins on tie, the
+                    # loser fills a blank. If both are non-empty and
+                    # different, keep the existing (first write wins
+                    # to avoid race-condition churn).
+                    if existing_url.strip():
+                        merged_url = existing_url
+                    elif (post_url or "").strip():
+                        merged_url = post_url
+                    else:
+                        merged_url = existing_url
+                    # Merge observed_at: keep the earliest
+                    # (lexicographic MIN on the ISO-shaped string).
+                    # Fetch the loser's observed_at from any
+                    # pre-reparenting row pointing at the loser (if
+                    # any) so we can compare against the existing
+                    # winner-side observed_at.
+                    loser_observed_row = conn.execute(
+                        "SELECT observed_at FROM extracted_code_provenance "
+                        "WHERE code_id = ? AND post_id = ?",
+                        (int(loser["id"]), str(loser["post_id"])),
+                    ).fetchone()
+                    loser_observed = (
+                        loser_observed_row["observed_at"]
+                        if loser_observed_row else None
+                    )
+                    if not existing_observed and loser_observed:
+                        merged_observed = loser_observed
+                    elif existing_observed and not loser_observed:
+                        merged_observed = existing_observed
+                    elif existing_observed and loser_observed:
+                        merged_observed = min(
+                            str(existing_observed),
+                            str(loser_observed),
+                        )
+                    else:
+                        merged_observed = existing_observed
+                    conn.execute(
+                        "UPDATE extracted_code_provenance SET "
+                        "source_authority = ?, post_url = ?, "
+                        "observed_at = ? "
+                        "WHERE id = ?",
+                        (
+                            merged_authority,
+                            merged_url,
+                            merged_observed,
+                            existing_row["id"],
+                        ),
+                    )
+                # Step 3: stats counter. We count every loser
+                # provenance row we attempted to record (whether
+                # inserted or merged). The actual final provenance
+                # row count is the canonical correctness check.
+                stats["loser_provenance_recorded"] += 1
+            except sqlite3.IntegrityError:
+                # UNIQUE(code_id, post_id) already recorded.
+                pass
+            # t_64e86d72 round-4 Blocker 1: re-parent ALL child rows
+            # that reference the loser BEFORE deleting it, otherwise
+            # SQLite raises ``IntegrityError: FOREIGN KEY constraint
+            # failed`` and the surrounding transaction rolls back —
+            # the upgrade is impossible to complete.
+            #
+            # Two FK children on ``extracted_codes.id``:
+            #   1. ``publish_attempts.code_id`` — published/audit
+            #      history of THIS specific code_id. A canonical row
+            #      must keep the loser-side publish attempts because
+            #      they were real publication events for the same
+            #      logical code; deleting them is an audit loss.
+            #      We UPDATE the FK to point at the winner id.
+            #   2. ``extracted_code_provenance.code_id`` — already
+            #      created above with INSERT OR IGNORE on the WINNER.
+            #      If a legacy schema had pre-existing provenance
+            #      rows pointing at the LOSER (e.g. created via a
+            #      partial t_a212d9d6 commit before the round-3 fix
+            #      landed), we must re-parent them too. Re-parenting
+            #      is the lossless option: dropping would silently
+            #      delete evidence that the loser was once observed.
+            try:
+                # 1) publish_attempts re-parenting.
+                conn.execute(
+                    "UPDATE publish_attempts SET code_id = ? "
+                    "WHERE code_id = ?",
+                    (int(winner["id"]), int(loser["id"])),
+                )
+                # 2) extracted_code_provenance re-parenting.
+                # t_8c82b997 round-5 Blocker 1 fix: preserve
+                # observed_at during re-parenting (the pre-fix
+                # SELECT omitted observed_at so SQLite filled
+                # CURRENT_TIMESTAMP, silently rewriting history).
+                # We project observed_at through the SELECT and use
+                # INSERT OR IGNORE so the pre-existing winner-side row
+                # (if any) keeps its stronger metadata. The earlier
+                # INSERT/UPDATE block above already did the
+                # deterministic merge for (winner_code_id,
+                # loser.post_id); here we focus on moving the
+                # loser-side rows to the winner while preserving their
+                # observed_at verbatim.
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO extracted_code_provenance
+                        (code_id, source_authority, post_id, post_url,
+                         observed_at)
+                    SELECT ?, source_authority, post_id, post_url,
+                           observed_at
+                    FROM extracted_code_provenance
+                    WHERE code_id = ?
+                    """,
+                    (int(winner["id"]), int(loser["id"])),
+                )
+                # After the IGNORE above, any pre-existing winner-side
+                # row already had its deterministic merge applied
+                # above; the SELECT projection here just moves
+                # loser-side rows that did NOT collide. Now apply the
+                # deterministic merge for any (winner_code_id,
+                # loser_post_id) that already exists but was just
+                # touched by this SELECT (the merge runs the same
+                # rules as the loser.post_id step above).
+                for loser_row in conn.execute(
+                    "SELECT post_id, source_authority, post_url, "
+                    "observed_at FROM extracted_code_provenance "
+                    "WHERE code_id = ?",
+                    (int(loser["id"]),),
+                ).fetchall():
+                    self_post_id = loser_row["post_id"]
+                    self_authority = loser_row["source_authority"]
+                    self_url = loser_row["post_url"] or ""
+                    self_observed = loser_row["observed_at"]
+                    existing_row = conn.execute(
+                        "SELECT id, source_authority, post_url, "
+                        "observed_at FROM extracted_code_provenance "
+                        "WHERE code_id = ? AND post_id = ?",
+                        (int(winner["id"]), self_post_id),
+                    ).fetchone()
+                    if existing_row is None:
+                        continue
+                    # Apply the same deterministic merge.
+                    try:
+                        from collectors.source_authority import (
+                            rank_for_authority as _rank_for_authority,
+                        )
+                    except Exception:  # pragma: no cover — defensive
+                        _rank_for_authority = lambda a: (
+                            1 if a == "official" else
+                            2 if a == "public_wiki" else
+                            3 if a == "attributable_guide" else
+                            4 if a == "bahamut" else 999
+                        )
+                    existing_rank = _rank_for_authority(
+                        existing_row["source_authority"],
+                    )
+                    new_rank = _rank_for_authority(self_authority)
+                    merged_authority = (
+                        self_authority
+                        if new_rank < existing_rank
+                        else existing_row["source_authority"]
+                    )
+                    existing_url = existing_row["post_url"] or ""
+                    if existing_url.strip():
+                        merged_url = existing_url
+                    elif self_url.strip():
+                        merged_url = self_url
+                    else:
+                        merged_url = existing_url
+                    existing_observed = existing_row["observed_at"]
+                    if not existing_observed and self_observed:
+                        merged_observed = self_observed
+                    elif existing_observed and not self_observed:
+                        merged_observed = existing_observed
+                    elif existing_observed and self_observed:
+                        merged_observed = min(
+                            str(existing_observed), str(self_observed),
+                        )
+                    else:
+                        merged_observed = existing_observed
+                    conn.execute(
+                        "UPDATE extracted_code_provenance SET "
+                        "source_authority = ?, post_url = ?, "
+                        "observed_at = ? WHERE id = ?",
+                        (
+                            merged_authority,
+                            merged_url,
+                            merged_observed,
+                            existing_row["id"],
+                        ),
+                    )
+                conn.execute(
+                    "DELETE FROM extracted_code_provenance "
+                    "WHERE code_id = ?",
+                    (int(loser["id"]),),
+                )
+            except sqlite3.IntegrityError as exc:
+                # Surface unexpected FK / UNIQUE failures as a
+                # migration error so the surrounding ROLLBACK fires
+                # and the operator sees the real cause.
+                raise RuntimeError(
+                    "lossless NOCASE migration: failed to re-parent "
+                    "child rows for loser id="
+                    f"{loser['id']} → winner id={winner['id']}: "
+                    f"{exc}"
+                ) from exc
+            # Now safe to delete the loser row — every FK child has
+            # been moved to the winner.
+            conn.execute(
+                "DELETE FROM extracted_codes WHERE id = ?",
+                (loser["id"],),
+            )
+            stats["loser_rows_deleted"] += 1
+
+    # 2. Drop the legacy BINARY index (if present) so the NOCASE one can
+    #    be created under the same name. After the collision reconciliation
+    #    above the index can no longer reject any insert.
+    if _index_exists(conn, table=table, index_name=index_name):
+        try:
+            conn.execute(f"DROP INDEX {index_name}")
+        except sqlite3.OperationalError:  # pragma: no cover
+            pass
+
+    # 3. Create the new NOCASE index. CREATE UNIQUE INDEX without
+    #    IF NOT EXISTS is intentional here: the helper is the single
+    #    owner of this index and the surrounding transaction guarantees
+    #    atomicity.
+    colls = ", ".join(f"{c} COLLATE NOCASE" for c in columns)
+    ddl = f"CREATE UNIQUE INDEX {index_name} ON {table}({colls})"
+    conn.execute(ddl)
+    stats["index_rebuilt"] = True
+    return stats
+
+
+def _index_exists(
+    conn: sqlite3.Connection, *, table: str, index_name: str,
+) -> bool:
+    """Return True if ``index_name`` exists on ``table``."""
+    try:
+        cur = conn.execute(f"PRAGMA index_list({table})")
+        for row in cur.fetchall():
+            if row[1] == index_name:
+                return True
+    except sqlite3.OperationalError:
+        pass
+    return False
+
+
+def _ensure_unique_index_nocase(
+    conn: sqlite3.Connection,
+    *,
+    table: str,
+    index_name: str,
+    columns: tuple[str, ...],
+) -> dict:
+    """Idempotently create the COLLATE NOCASE unique index.
+
+    t_a212d9d6 Fix #3 + t_b9320ff3 round-3: a legacy DB created before
+    the NOCASE index migration will have a BINARY unique index under
+    ``index_name`` AND may legitimately contain case variants such as
+    ``UP9VYKDG/TW`` + ``up9vykdg/tw``. The pre-fix migration path
+    (DROP + CREATE NOCASE) crashes with ``IntegrityError`` because the
+    new index rejects the legacy duplicate rows. The round-3 fix
+    reconciles every collision into one deterministic canonical row +
+    N-1 durable provenance rows BEFORE rebuilding the index. See
+    :func:`_reconcile_legacy_case_collisions_and_rebuild_index` for the
+    full design.
+
+    Returns a stats dict suitable for the migration log line:
+
+      ``{"collisions_found": int, "loser_rows_deleted": int, ...}``
+    """
+    if _index_is_already_nocase(
+        conn, table=table, index_name=index_name, columns=columns,
+    ):
+        return {
+            "collisions_found": 0,
+            "loser_rows_deleted": 0,
+            "loser_provenance_recorded": 0,
+            "winners_merged": 0,
+            "index_rebuilt": False,
+        }
+    return _reconcile_legacy_case_collisions_and_rebuild_index(
+        conn, table=table, index_name=index_name, columns=columns,
+    )
 
 
 # ── app_settings (t_f8b16b11 F3) ─────────────────────────────────────────────
@@ -170,6 +1019,36 @@ def get_raw_posts_since(since: str, platform: str = None, server: str = None) ->
     parts.append("ORDER BY created_at DESC")
     rows = conn.execute(" ".join(parts), params).fetchall()
     conn.close()
+    return [dict(r) for r in rows]
+
+
+def get_raw_posts_by_ids(post_ids: list[str]) -> list[dict]:
+    """Return ``raw_posts`` rows for a list of post_ids.
+
+    t_a212d9d6 Fix #2: the reconciliation step derives source authority
+    from the trusted ``raw_posts.platform`` column. When the pipeline
+    already holds the post rows in memory (fresh Step 5 with
+    ``all_posts`` / ``needing_llm``) we skip the DB lookup; for the
+    resume Layer 2 path we make a single batched query here.
+
+    Empty / unknown post_ids are silently skipped — a missing row just
+    means the caller did not yet ``upsert_raw_post`` for that id (e.g.
+    a test fixture), and the lookup is forgiving on partial state.
+
+    Returns a list of ``raw_posts`` columns as plain dicts.
+    """
+    cleaned = [str(pid) for pid in post_ids if pid]
+    if not cleaned:
+        return []
+    conn = get_connection()
+    try:
+        placeholders = ",".join("?" for _ in cleaned)
+        rows = conn.execute(
+            f"SELECT * FROM raw_posts WHERE id IN ({placeholders})",
+            cleaned,
+        ).fetchall()
+    finally:
+        conn.close()
     return [dict(r) for r in rows]
 
 
@@ -522,6 +1401,13 @@ def insert_extracted_code(
     ``publish_state='baseline_suppressed'`` on a duplicate insert simply
     has no effect (the duplicate is rejected, the original row's
     publish_state is preserved).
+
+    t_a212d9d6 Fix #3: the unique index is now ``COLLATE NOCASE``, so
+    case variants of the same code (e.g. ``UP9VYKDG`` vs ``up9vykdg``)
+    collapse into a single row. The display value stored on the row is
+    the FIRST observation's verbatim spelling — subsequent
+    (case-variant) duplicate inserts are rejected without changing the
+    canonical row's display.
     """
     # Parse expiry_hint to populate expiry_parsed column so that
     # get_unpublished_codes() / mark_expired_codes() can filter correctly.
@@ -549,6 +1435,175 @@ def insert_extracted_code(
         inserted = False  # duplicate (code + server unique)
     conn.close()
     return inserted
+
+
+# ── t_a212d9d6 Fix #4: durable multi-source provenance ────────────────────
+# When a lower-authority source (e.g. Pocket Tactics) observes a code that
+# the higher-authority source (e.g. official Facebook) has already
+# canonicalised, the canonical row's reward / expiry / source_url stay
+# untouched — but the lower-authority observation is durable recorded in
+# ``extracted_code_provenance`` so a later cycle or audit can see "this
+# code was independently observed by N sources". The canonical row keeps
+# the highest-authority fields; the provenance table accumulates evidence
+# without overwriting anything.
+
+
+def get_code_id_by_canonical_identity(code: str, server: str) -> int | None:
+    """Return the ``extracted_codes.id`` for a ``(code, server)`` lookup.
+
+    The lookup uses ``COLLATE NOCASE`` so case variants (and the
+    server aliases in :func:`collectors.reconcile_same_cycle.normalize_server`)
+    resolve to the same canonical row.
+
+    Returns ``None`` when no row matches.
+    """
+    # Local import to avoid a circular dependency at module load time
+    # (reconcile_same_cycle imports nothing back from storage).
+    from collectors.reconcile_same_cycle import (
+        normalize_code,
+        normalize_server,
+    )
+
+    code_n = normalize_code(code or "")
+    server_n = normalize_server(server or "")
+    if not code_n or not server_n or server_n == "UNKNOWN":
+        return None
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT id FROM extracted_codes "
+            "WHERE code = ? COLLATE NOCASE AND server = ? COLLATE NOCASE "
+            "ORDER BY id ASC LIMIT 1",
+            (code_n, server_n),
+        ).fetchone()
+    finally:
+        conn.close()
+    return int(row[0]) if row else None
+
+
+def record_code_provenance(
+    code_id: int,
+    *,
+    source_authority: str,
+    post_id: str,
+    post_url: str | None = None,
+) -> bool:
+    """Record a multi-source observation of an existing canonical code.
+
+    Idempotent: a duplicate ``(code_id, post_id)`` is silently swallowed
+    (the UNIQUE constraint triggers ``IntegrityError`` → return False).
+    The canonical row's data is NEVER modified by this helper.
+
+    Returns True if a new provenance row was inserted, False on duplicate.
+    """
+    if not code_id or not source_authority or not post_id:
+        return False
+    conn = get_connection()
+    try:
+        conn.execute(
+            """
+            INSERT INTO extracted_code_provenance
+                (code_id, source_authority, post_id, post_url)
+            VALUES (?, ?, ?, ?)
+            """,
+            (int(code_id), str(source_authority), str(post_id), post_url),
+        )
+        conn.commit()
+        inserted = True
+    except sqlite3.IntegrityError:
+        inserted = False
+    finally:
+        conn.close()
+    return inserted
+
+
+def get_code_provenance(code_id: int) -> list[dict]:
+    """Return all provenance rows for a canonical code, newest first.
+
+    Empty list when the code has no provenance yet (only the canonical
+    observation).
+    """
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, code_id, source_authority, post_id, post_url,
+                   observed_at
+            FROM extracted_code_provenance
+            WHERE code_id = ?
+            ORDER BY observed_at DESC, id DESC
+            """,
+            (int(code_id),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def insert_extracted_code_with_provenance(
+    *,
+    post_id: str,
+    code: str,
+    server: str,
+    source_authority: str,
+    reward_description: str | None = None,
+    expiry_hint: str | None = None,
+    code_in_image: bool = False,
+    confidence: float | None = None,
+    source_url: str | None = None,
+    publish_state: str | None = None,
+    publish_suppressed_reason: str | None = None,
+) -> dict:
+    """Insert-or-record-provenance in a single helper.
+
+    Returns a dict with the canonical insert outcome AND the provenance
+    outcome so the caller can branch:
+
+      * ``{"inserted": True, "provenance_recorded": False, ...}`` —
+        a NEW canonical row was inserted (no existing row to attach
+        provenance to).
+      * ``{"inserted": False, "provenance_recorded": True, "code_id": N}`` —
+        an existing canonical row was preserved, the new observation
+        was recorded as provenance.
+
+    The canonical row's fields (reward / expiry / source_url) are NEVER
+    modified by the duplicate path; only ``extracted_code_provenance``
+    is updated. This honours the "lower-authority observations may add
+    provenance but may not overwrite valid higher-authority metadata"
+    contract from t_a212d9d6 Fix #4.
+    """
+    inserted = insert_extracted_code(
+        post_id=post_id,
+        code=code,
+        server=server,
+        reward_description=reward_description,
+        expiry_hint=expiry_hint,
+        code_in_image=code_in_image,
+        confidence=confidence,
+        source_url=source_url,
+        publish_state=publish_state,
+        publish_suppressed_reason=publish_suppressed_reason,
+    )
+    code_id = get_code_id_by_canonical_identity(code, server)
+    result: dict = {
+        "inserted": bool(inserted),
+        "code_id": code_id,
+        "provenance_recorded": False,
+    }
+    if inserted or code_id is None:
+        # Fresh insert path: provenance is the canonical row itself.
+        # No additional provenance record needed.
+        return result
+    # Duplicate path: record a provenance row (idempotent on
+    # (code_id, post_id)). This preserves the canonical row while
+    # accumulating evidence of the new observation.
+    result["provenance_recorded"] = record_code_provenance(
+        code_id,
+        source_authority=source_authority,
+        post_id=post_id,
+        post_url=source_url,
+    )
+    return result
 
 
 def mark_published(code_id: int):
