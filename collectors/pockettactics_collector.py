@@ -33,6 +33,7 @@ Checkpoint shape (stored in ``pipeline_checkpoints.cursor_json``)
 ::
 
     {
+      "last_seen_active_codes_sha256": <sha256 hex of canonical active list>,
       "last_seen_text_sha256": <sha256 hex of compact text>,
       "last_seen_article_modified_time": "2026-07-17T11:26:11Z",
       "last_seen_url": "https://www.pockettactics.com/reverse-1999/codes",
@@ -40,12 +41,38 @@ Checkpoint shape (stored in ``pipeline_checkpoints.cursor_json``)
       "last_seen_text_snippet": "<first 160 chars of compact text>",
     }
 
-The freshness anchor (``article:modified_time``) is required for
-checkpoint advancement. A new cycle whose body changed but whose
-``article:modified_time`` is OLDER than the recorded checkpoint is
-treated as a stale-snapshot regression and the checkpoint does NOT
-advance (this prevents the upstream from accidentally rolling back
-to an older build mid-cycle).
+The six fields split cleanly into two identities:
+
+  * **Semantic identity** —
+    ``last_seen_active_codes_sha256`` carries the canonical
+    active-code identity: SHA-256 hex of the sorted
+    ``(code, server)`` rows the parser produced on the last
+    successful cycle (see ``pockettactics_parser``).
+    ``last_seen_parser_row_count`` records how many rows fed
+    that hash. This identity is stable across a dynamic-only
+    mutation of the live page (ad injection, share bar,
+    comment region, randomised epoch) that does not touch the
+    active list — the collector stays quiet (no synthetic
+    post, no warning) when only this raw observation moves.
+
+  * **Raw observation** —
+    ``last_seen_text_sha256`` carries the SHA-256 hex of the
+    compact text, ``last_seen_article_modified_time`` carries
+    the upstream ``<meta property="article:modified_time">``
+    freshness anchor, ``last_seen_url`` records the page
+    observed, and ``last_seen_text_snippet`` records the
+    first ``CHECKPOINT_SNIPPET_MAX_CHARS`` (160) chars of
+    compact text for human/operator triage. These fields are
+    the raw HTML / metadata snapshot, separate from the
+    semantic identity so the two are not conflated.
+
+The freshness anchor (``article:modified_time``) is required
+for checkpoint advancement. A new cycle whose body changed
+but whose ``article:modified_time`` is OLDER than the
+recorded checkpoint is treated as a stale-snapshot regression
+and the checkpoint does NOT advance (this prevents the
+upstream from accidentally rolling back to an older build
+mid-cycle).
 """
 
 from __future__ import annotations
@@ -125,6 +152,26 @@ def _checkpoint_sha(checkpoint: dict | None) -> str | None:
     return str(v) if v else None
 
 
+def _checkpoint_semantic_identity(checkpoint: dict | None) -> str | None:
+    """Return the canonical active-codes ``sha256`` from the
+    checkpoint, or ``None`` when absent.
+
+    The semantic identity is the SHA-256 hex of the sorted
+    ``(code, server)`` rows the parser produced on the last
+    successful cycle. It is separated from the raw HTML body
+    sha (``last_seen_text_sha256``) so a dynamic-only mutation of
+    the page (ad injection, share bar, comment region,
+    randomised epoch) does NOT change the semantic identity and
+    the collector can stay quiet (no synthetic post, no warning,
+    only the bounded raw observation advances).
+
+    Legacy checkpoints (pre-``t_7e3ee621``) only carry the raw
+    body sha — the semantic identity is ``None`` for those.
+    """
+    v = _checkpoint_value(checkpoint, "last_seen_active_codes_sha256")
+    return str(v) if v else None
+
+
 def _checkpoint_row_count(checkpoint: dict | None) -> int | None:
     v = _checkpoint_value(checkpoint, "last_seen_parser_row_count")
     if v is None:
@@ -135,22 +182,45 @@ def _checkpoint_row_count(checkpoint: dict | None) -> int | None:
         return None
 
 
+def _is_strictly_older(new: str | None, old: str | None) -> bool:
+    """Return True iff ``new`` is strictly older than ``old``.
+
+    Pocket Tactics exposes ``article:modified_time`` as an ISO
+    8601 string (``YYYY-MM-DDTHH:MM:SSZ``); string comparison
+    matches chronological order, so ``<`` is the right ordering
+    operator for a strict-less-than test.
+
+    Distinct from the previous ``_is_fresher`` (which used ``>``):
+    "strictly older" is the only freshness state that should
+    fail-closed. Equal freshness is healthy noise (when the
+    semantic identity is unchanged) or a genuine semantic
+    change (when the identity moved). Missing freshness values
+    (``None``) are treated as "unknown" — the caller (the
+    collector) decides how to handle them.
+    """
+    if not new or not old:
+        return False
+    return str(new) < str(old)
+
+
 def _is_fresher(new: str | None, old: str | None) -> bool:
     """Return True iff ``new`` is strictly newer than ``old``.
 
-    Pocket Tactics exposes ``article:modified_time`` as an ISO 8601
-    string (``YYYY-MM-DDTHH:MM:SSZ``); string comparison matches
-    chronological order, so a simple ``>`` is the right ordering
-    operator. None values are treated as "unknown" — any new value
-    that is non-None wins (the upstream gave us something; the old
-    cycle had no record).
+    Retained for the legacy "freshness gate" snapshot that the
+    collector's docstring still references; the new
+    semantic-identity path uses ``_is_strictly_older`` instead
+    so equal freshness is allowed (it is no longer conflated
+    with a regression).
+
+    Pocket Tactics exposes ``article:modified_time`` as an ISO
+    8601 string (``YYYY-MM-DDTHH:MM:SSZ``); string comparison
+    matches chronological order. ``None`` is treated as
+    "unknown" — any non-``None`` new value with a missing old
+    value wins (the new cycle's evidence is the best we have).
     """
     if not new:
         return False
     if not old:
-        # Old checkpoint had no freshness evidence (e.g. legacy
-        # deployment): the new cycle's value is the best we have,
-        # so accept it as a fresher anchor.
         return True
     return str(new) > str(old)
 
@@ -255,26 +325,41 @@ class PocketTacticsCollector:
                 "structural drift — refusing checkpoint advance"
             )
 
-        # Freshness gate: a regressed article:modified_time means the
-        # upstream is serving an older snapshot. Don't overwrite our
-        # newer evidence with the older one.
+        # Freshness gate: a strictly older ``article:modified_time``
+        # means the upstream is serving an older snapshot. Don't
+        # overwrite our newer evidence with the older one — this is
+        # the only fail-closed pathway.
         new_freshness = meta.get("article_modified_time")
         old_freshness = _checkpoint_freshness(checkpoint)
         old_sha = _checkpoint_sha(checkpoint)
+        old_semantic_id = _checkpoint_semantic_identity(checkpoint)
 
+        # Compute the canonical semantic identity from the parsed
+        # rows. This is the SHA-256 over the sorted ``(code, server)``
+        # pairs — invariant under parser invocation order and source
+        # reordering, so a deterministic-parser re-run on the same
+        # HTML always produces the same identity (and a dynamic-only
+        # mutation of the page that does not touch the active list
+        # keeps the identity stable).
+        new_semantic_id = pt_parser.canonical_active_codes_sha256(rows)
+
+        # Short-circuit: body sha unchanged == nothing to do.
+        # Identical content as last cycle (no dynamic noise, no
+        # semantic change). Healthy-empty result; do NOT advance
+        # the checkpoint.
         if old_sha == body_sha:
-            # No change — same content as last cycle. Healthy-empty
-            # result; do NOT advance the checkpoint.
             logger.info(
                 "Pocket Tactics unchanged (sha=%s); skipping emit",
                 body_sha[:12],
             )
             return [], None
 
-        if not _is_fresher(new_freshness, old_freshness):
-            # Body changed but freshness regressed. Treat as stale
-            # snapshot. Refuse to advance the checkpoint; emit no
-            # posts this cycle.
+        # Fail-closed: strictly older freshness. Don't accept a
+        # snapshot that is older than the recorded checkpoint.
+        # Triggered by upstream rolling back to an older build
+        # mid-cycle; we refuse to overwrite the persisted state
+        # with stale evidence.
+        if _is_strictly_older(new_freshness, old_freshness):
             logger.warning(
                 "Pocket Tactics body changed but freshness regressed "
                 "(old=%r new=%r); refusing checkpoint advance",
@@ -282,7 +367,43 @@ class PocketTacticsCollector:
             )
             return [], None
 
-        # Build the synthetic post.
+        # Semantic identity is the authoritative signal once the
+        # freshness gate has passed. Distinguish three cases:
+        #
+        #   (a) semantic identity unchanged (the prior checkpoint
+        #       carries it) AND body sha changed: dynamic-only
+        #       mutation. Quiet: no synthetic post, no warning.
+        #       The bounded raw observation advances so an
+        #       operator can inspect the live page state.
+        #   (b) semantic identity changed AND body sha changed:
+        #       genuine semantic change. Emit a synthetic post.
+        #   (c) semantic identity unchanged at the corpus level
+        #       (codes identical) but the prior checkpoint is
+        #       legacy (no semantic identity stored): first
+        #       cycle after an upgrade. Emit the synthetic post
+        #       so the operator sees the new state.
+        if old_semantic_id == new_semantic_id and old_semantic_id is not None:
+            # Case (a): dynamic-only mutation. Update the bounded
+            # raw observation only; do not emit a synthetic post.
+            checkpoint_update = {
+                "last_seen_active_codes_sha256": new_semantic_id,
+                "last_seen_text_sha256": body_sha,
+                "last_seen_article_modified_time": new_freshness,
+                "last_seen_url": POCKETTACTICS_URL,
+                "last_seen_parser_row_count": len(rows),
+                "last_seen_text_snippet": snippet,
+            }
+            logger.info(
+                "Pocket Tactics dynamic-only body change "
+                "(semantic_identity unchanged=%s, raw_sha=%s); "
+                "advancing bounded raw observation only, no emit",
+                new_semantic_id[:12], body_sha[:12],
+            )
+            return [], checkpoint_update
+
+        # Case (b) + (c): genuine semantic change OR legacy
+        # first cycle. Build the synthetic post. The body sha
+        # + semantic identity together form the new checkpoint.
         post_id = f"pt_{body_sha[:16]}"
         created_at = new_freshness or ""  # ISO timestamp from upstream
         raw_payload_excerpt = compact_text[: config.RAW_PAYLOAD_EXCERPT_MAX_CHARS]
@@ -334,6 +455,7 @@ class PocketTacticsCollector:
         }
 
         checkpoint_update = {
+            "last_seen_active_codes_sha256": new_semantic_id,
             "last_seen_text_sha256": body_sha,
             "last_seen_article_modified_time": new_freshness,
             "last_seen_url": POCKETTACTICS_URL,
@@ -342,8 +464,10 @@ class PocketTacticsCollector:
         }
 
         logger.info(
-            "Pocket Tactics fetch: rows=%d freshness=%s sha=%s",
+            "Pocket Tactics fetch: rows=%d freshness=%s sha=%s "
+            "semantic_id=%s",
             len(rows), new_freshness, body_sha[:12],
+            new_semantic_id[:12],
         )
         return [post], checkpoint_update
 

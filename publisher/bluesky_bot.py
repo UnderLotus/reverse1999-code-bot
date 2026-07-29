@@ -19,6 +19,12 @@ from atproto.exceptions import AtProtocolError
 import config
 from storage import db
 
+# t_2909a5a6: shared rich-text builder. Every live send path in this
+# module routes through ``build_post_payload`` so the regex / offset /
+# facet-construction logic lives in exactly one place. See
+# ``publisher.rich_text`` for the construction contract.
+from publisher.rich_text import build_post_payload
+
 logger = logging.getLogger(__name__)
 
 RESPONSE_EXCERPT_MAX_CHARS = 500
@@ -58,6 +64,51 @@ class BlueskyPublisher:
         client.login(login=config.BLUESKY_HANDLE, password=config.BLUESKY_APP_PASSWORD)
         self._session_initialized = True
         logger.info("BlueskyPublisher: session created for handle=%s", config.BLUESKY_HANDLE)
+
+    # ── Shared live send construction (t_2909a5a6) ─────────────────────────────
+    #
+    # Every live send path in this module — single, batch, code-health,
+    # status-health — calls :func:`_send_with_facets` so the rich-text
+    # construction (UTF-8 byte offsets, CJK-aware hashtag matching,
+    # typed ``app.bsky.richtext.facet#tag`` features) lives in exactly
+    # one place. The helper is the single source of truth for how
+    # formatter text becomes an AT Protocol payload.
+    #
+    # Contract:
+    #   * ``post_text`` is the formatter's output (already byte-final
+    #     under the 300-grapheme budget). The helper MUST NOT mutate
+    #     the text — only construct facets around it.
+    #   * ``langs`` defaults to ``["en"]`` to match the pre-existing
+    #     behaviour of every path that called ``client.send_post``
+    #     directly with ``langs=["en"]``.
+    #   * The returned object is whatever ``Client.send_post`` returns
+    #     (typed ``CreateRecordResponse`` in atproto >= 0.3); the four
+    #     caller paths keep their existing URI extraction semantics.
+    #
+    # Failure semantics:
+    #   * ``AtProtocolError`` propagates to the caller so each path
+    #     can apply its own retry / rate-limit / credential error
+    #     handling (e.g. 429 stops the cycle for single / batch but
+    #     is logged-and-returned-False for the health-check paths).
+    #   * Other exceptions also propagate — same rationale.
+
+    def _send_with_facets(
+        self,
+        client: Client,
+        post_text: str,
+        langs: list[str] | None = None,
+    ):
+        """
+        Build the rich-text payload and call ``client.send_post``.
+
+        Returns the atproto SDK's ``CreateRecordResponse`` so the
+        caller can extract ``.uri`` / ``.cid`` exactly as it did
+        before this slice landed.
+        """
+        if langs is None:
+            langs = ["en"]
+        text_out, facets = build_post_payload(post_text, langs=langs)
+        return client.send_post(text_out, langs=langs, facets=facets or None)
 
     # ── Credential validation ──────────────────────────────────────────────────
 
@@ -212,7 +263,7 @@ class BlueskyPublisher:
                 break
 
             try:
-                resp = client.send_post(post_text, langs=["en"])
+                resp = self._send_with_facets(client, post_text)
                 uri: str | None = None
                 if isinstance(resp, dict):
                     uri = resp.get("uri")
@@ -360,10 +411,7 @@ class BlueskyPublisher:
                 break
 
             try:
-                resp = client.send_post(
-                    post_text,
-                    langs=["en"],  # primary language tag; atproto limits to 3
-                )
+                resp = self._send_with_facets(client, post_text)
                 # Success — extract URI and CID from response.
                 # atproto >= 0.3 returns atproto_types.CreateRecordResponse (object with
                 # .uri / .cid attributes). Older versions returned dict with 'uri' key.
@@ -493,7 +541,7 @@ class BlueskyPublisher:
             self._login(client)
 
         try:
-            resp = client.send_post(post_text, langs=["en"])
+            resp = self._send_with_facets(client, post_text)
             uri: str | None = None
             if isinstance(resp, dict):
                 uri = resp.get("uri")
@@ -636,7 +684,7 @@ class BlueskyPublisher:
             self._login(client)
 
         try:
-            resp = client.send_post(post_text, langs=["en"])
+            resp = self._send_with_facets(client, post_text)
             uri: str | None = None
             if isinstance(resp, dict):
                 uri = resp.get("uri")

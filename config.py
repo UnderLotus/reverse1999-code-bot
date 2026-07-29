@@ -166,6 +166,27 @@ BAHAMUT_FETCH_PROVIDER = os.getenv("BAHAMUT_FETCH_PROVIDER", "jina_reader").stri
 # ``BAHAMUT_FETCH_PROVIDER=desktop_html`` for the legacy parser rollback.
 ENABLE_BAHAMUT = env_flag("ENABLE_BAHAMUT", default=True)
 
+# ── Startup build identity (kanban t_0e2812e2) ──────────────────────────────
+# Allowlisted, non-secret runtime values for the bounded process-startup
+# identity line emitted by ``startup_identity.emit_startup_identity_once``.
+# The Dockerfile is the documented source of truth — these ARG/ENV values
+# are baked into the image at build time so a clean CI image without
+# ``.git`` still reports a coherent identity. The Python layer never
+# reaches into ``.git``; ``startup_identity`` reads from these names only.
+#
+# Field semantics:
+#   * R1999_RELEASE_VERSION  — image release tag (e.g. ``v1.3.0``).
+#   * R1999_GIT_COMMIT       — short or full commit SHA at build time.
+#   * R1999_BUILD_TIMESTAMP  — ISO-8601 UTC timestamp of the build.
+#
+# Defaults are the literal ``unknown`` token so a fresh container with
+# no Dockerfile / no env file emits a coherent line that the operator
+# can grep for. Sanitization, allowlisting, and boundedness live in
+# ``startup_identity.py``.
+R1999_RELEASE_VERSION = os.getenv("R1999_RELEASE_VERSION", "unknown")
+R1999_GIT_COMMIT = os.getenv("R1999_GIT_COMMIT", "unknown")
+R1999_BUILD_TIMESTAMP = os.getenv("R1999_BUILD_TIMESTAMP", "unknown")
+
 # ── Wikiru JP collector (t_89f6418c) ────────────────────────────────────────
 # Public Wikiru redemption-code page; safe to keep as default.
 #

@@ -1,5 +1,53 @@
 # Changelog
 
+## v1.3.1 — 2026-07-30
+
+### English
+
+#### Added
+
+- Added one bounded startup identity record with release, commit, build timestamp, and active Bahamut provider metadata.
+- Added UTF-8-correct Bluesky hashtag facets across every live publishing path without changing formatter text.
+
+#### Changed
+
+- Pocket Tactics checkpointing now separates canonical active-code semantics from dynamic raw-page observations, suppressing repeated non-semantic warnings while preserving fail-closed freshness handling.
+- Docker build metadata now aligns runtime release identity with OCI version, revision, and creation labels.
+
+#### Fixed
+
+- Completed deterministic Bahamut resume posts are marked only after canonical rows and provenance are durable, preventing the same legacy posts from being reprocessed every cycle.
+- Restored the Docker runtime `WORKDIR` contract for the scheduler entrypoint.
+- Strengthened regression evidence for resume persistence, cycle isolation, and clean-image startup behavior.
+
+#### Upgrade notes
+
+- No database rebuild or migration command is required; keep the existing v1.3.0 SQLite database.
+- Build images with explicit `R1999_RELEASE_VERSION`, `R1999_GIT_COMMIT`, and `R1999_BUILD_TIMESTAMP` values to make startup identity fully observable.
+
+### 繁體中文
+
+#### 新增
+
+- 新增一次性的有界啟動識別紀錄，包含 release、commit、build timestamp 與啟用中的 Bahamut provider。
+- 所有正式 Bluesky 發布路徑都會建立 UTF-8 byte offset 正確的 hashtag facets，且不改變原有 formatter 文字。
+
+#### 變更
+
+- Pocket Tactics checkpoint 改為分離 canonical active-code 語意與動態 raw page observation，壓低非語意頁面變動造成的重複警告，同時保留 freshness fail-closed。
+- Docker build metadata 會將 runtime release identity 與 OCI version、revision、created labels 對齊。
+
+#### 修正
+
+- Bahamut deterministic resume 只會在 canonical rows 與 provenance 完整持久化後寫入完成標記，避免相同 legacy posts 每輪重算。
+- 修復 scheduler entrypoint 的 Docker runtime `WORKDIR` 契約。
+- 強化 resume persistence、cycle isolation 與 clean-image startup 的 regression evidence。
+
+#### 升級注意事項
+
+- 不需要重建資料庫或執行額外 migration command；保留既有 v1.3.0 SQLite 資料庫。
+- 建置 image 時明確傳入 `R1999_RELEASE_VERSION`、`R1999_GIT_COMMIT` 與 `R1999_BUILD_TIMESTAMP`，即可完整觀測啟動版本識別。
+
 ## v1.3.0 — 2026-07-28
 
 ### English

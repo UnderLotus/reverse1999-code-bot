@@ -82,6 +82,7 @@ from publisher.formatter import (
 )
 from publisher.bluesky_bot import BlueskyPublisher
 from storage import db
+from startup_identity import emit_startup_identity_once
 
 # P3-A: 輕量 policy helper 拆分。See main_policy.py docstring + audit D3.
 # 只用於 source health / fallback 判定、checkpoint update policy、
@@ -1581,6 +1582,28 @@ class CodeBot:
             all_extracted = parser_extractions + extracted
             # 為了向後相容既有 tests / log 訊息，``extracted`` 仍保留
             # 為 LLM-only list（不含 parser_extractions）。
+            #
+            # t_7ba66bcd: also surface deterministic parser counts
+            # separately so the cycle log no longer collapses the
+            # ``951 rows / 57 posts`` figure into a single ambiguous
+            # ``X/Y candidate(s)`` number. The previous line read:
+            #   "LLM extracted results for 951/57 candidates"
+            # which made the audit's "no `951/57 candidate(s)`
+            # ambiguity" requirement impossible to satisfy — a
+            # deterministic-parser pass emitting 951 rows is not an
+            # LLM extraction, and the log needs to say so explicitly.
+            # We snapshot parser-extracted row counts before the LLM
+            # block so the summary reads:
+            #   * parser_posts / parser_rows — deterministic per the
+            #     parser_extractions list (wikiru / fandom / pt / fb)
+            #   * llm_input_posts / llm_rows / llm_batches — LLM only
+            bahamut_parser_ids: set[str] = set()
+            parser_rows = len(parser_extractions)
+            parser_post_ids = {
+                str(item.get("post_id", ""))
+                for item in parser_extractions
+                if item.get("post_id")
+            }
             if llm_candidates:
                 metrics["llm_batches"] = getattr(self.llm_filter, "_batches_count", 0)
                 # t_f8b16b11 F2: surface batch failures so the cycle fails
@@ -1593,14 +1616,39 @@ class CodeBot:
                 failed = getattr(self.llm_filter, "last_extraction_failures", []) or []
                 attempted = getattr(self.llm_filter, "last_batches_attempted", 0) or 0
                 succeeded = getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
+                # t_7ba66bcd: collect the Bahamut parser-handled IDs the
+                # LLM filter surfaced so we can record the completion
+                # marker AFTER the insert loop commits. Doing it
+                # inside ``extract_codes`` would write the marker
+                # before the canonical extracted_codes rows exist —
+                # a crash in between would silently drop the codes on
+                # the next cycle (the original production-run-120
+                # regression).
+                bahamut_parser_ids = set(
+                    getattr(self.llm_filter, "last_parser_handled_ids", set()) or set()
+                )
                 # P1-A: accumulate Step 5 LLM cycle stats. The resume
                 # contribution is already in cycle_llm_attempted/
                 # cycle_llm_succeeded (snapshot read above).
                 cycle_llm_attempted += attempted
                 cycle_llm_succeeded += succeeded
+                # t_7ba66bcd: metrics expose deterministic-parser
+                # counts separately so the next audit can verify the
+                # "no `951/57 candidate(s)` ambiguity" contract. A
+                # future metrics test asserts on these keys directly.
+                metrics["deterministic_parser_rows"] = parser_rows
+                metrics["deterministic_parser_posts"] = len(parser_post_ids)
+                metrics["bahamut_deterministic_parser_posts"] = len(
+                    bahamut_parser_ids
+                )
+                metrics["llm_input_posts"] = len(llm_candidates)
+                metrics["llm_rows"] = len(extracted)
                 logger.info(
-                    "LLM extracted results for %d/%d candidates "
-                    "(batches: %d/%d succeeded, %d failed)",
+                    "Step 5 extraction: deterministic parser_rows=%d "
+                    "(parser_posts=%d, bahamut_deterministic_posts=%d); "
+                    "LLM rows=%d for %d input posts (batches: %d/%d "
+                    "succeeded, %d failed)",
+                    parser_rows, len(parser_post_ids), len(bahamut_parser_ids),
                     len(extracted), len(llm_candidates),
                     succeeded, attempted, len(failed),
                 )
@@ -1613,11 +1661,20 @@ class CodeBot:
                         source="Step 5",
                     )
             else:
+                # t_7ba66bcd: same separation for the no-LLM branch
+                # — the previous "0/0" framing hid the fact that the
+                # cycle was entirely parser-driven. The summary now
+                # explicitly distinguishes the deterministic counts.
+                metrics["deterministic_parser_rows"] = parser_rows
+                metrics["deterministic_parser_posts"] = len(parser_post_ids)
+                metrics["llm_input_posts"] = 0
+                metrics["llm_rows"] = 0
                 logger.info(
-                    "No candidates for LLM filter (all %d candidate(s) "
-                    "handled by deterministic parser — Wikiru / Fandom "
-                    "primary extraction path).",
-                    len(candidates),
+                    "Step 5 extraction: deterministic parser_rows=%d "
+                    "(parser_posts=%d, bahamut_deterministic_posts=0); "
+                    "no LLM candidates this cycle (all %d handled by "
+                    "deterministic parser).",
+                    parser_rows, len(parser_post_ids), len(candidates),
                 )
 
             # t_a212d9d6 Fix #1 + #2 + #4: flatten the cycle's
@@ -1819,6 +1876,57 @@ class CodeBot:
                         code_n, server_n,
                         obs_authority, obs_post_id,
                     )
+
+            # t_7ba66bcd: Persist the Bahamut parser-handled completion
+            # markers AFTER the insert + provenance loop has committed
+            # every canonical row. The previous code path persisted the
+            # markers inside ``LLMFineFilter.extract_codes()`` via a
+            # local ``parser_handled_ids`` set that was never written to
+            # the DB — production run-120 to run-123 each reselected the
+            # same 57 split-section posts and re-extracted the same 951
+            # rows every cycle. Doing it here, after the insert commits,
+            # is the right contract:
+            #
+            #   * A crash before the insert finishes → no marker is
+            #     written; the next cycle reselects the post and re-runs
+            #     the deterministic parser (regression-safe).
+            #   * A crash after the insert finishes but before the marker
+            #     is written → the extracted_codes / provenance rows
+            #     already exist; the next cycle reselects the post, the
+            #     parser emits the same rows, ``extracted_codes``'s
+            #     UNIQUE(code, server) index dedups them, and the only
+            #     visible cost is a wasted parser pass (no data loss,
+            #     no duplicate publishes).
+            #   * A clean insert + marker write → the next cycle's
+            #     resume query skips the post, exactly the contract
+            #     ``get_coarse_passed_unprocessed`` was designed for.
+            #
+            # The marker is written per-post so a partial insert (some
+            # posts committed, some failed) still records markers only
+            # for the posts whose rows actually landed. We use a
+            # per-post try/except so a single DB hiccup doesn't abort
+            # the whole batch; the cycle log surfaces any failure.
+            marked = 0
+            for post_id in bahamut_parser_ids:
+                try:
+                    db.mark_parser_handled(post_id, "bahamut")
+                    marked += 1
+                except Exception as exc:  # noqa: BLE001 — observability, never fatal
+                    logger.warning(
+                        "t_7ba66bcd: mark_parser_handled failed for "
+                        "Bahamut post_id=%s: %s; the next cycle will "
+                        "re-run the deterministic parser (regression-safe, "
+                        "no data loss)",
+                        post_id, exc,
+                    )
+            if marked:
+                metrics["bahamut_parser_markers_written"] = marked
+                logger.info(
+                    "t_7ba66bcd: persisted parser-handled marker for "
+                    "%d Bahamut post(s) AFTER insert; next cycle's resume "
+                    "query will skip them",
+                    marked,
+                )
 
             # ── Step 6: Expire old codes ──────────────────────────────────────
             db.mark_expired_codes()
@@ -2995,9 +3103,20 @@ class CodeBot:
                 extracted = []
             # t_9a37bfee: deterministic 結果先送進 DB，順序與
             # fresh Step 5 一致（parser_extractions + LLM
-            # extracted）。後續 insert path iterate over 這個
+            # extracted）。後續 insert path iterate over這個
             # combined list，行為對外等同 fresh Step 5。
             all_extracted = parser_extractions + extracted
+            # t_7ba66bcd: capture Bahamut parser-handled post IDs from
+            # the LLM filter for the SAME reason fresh Step 5 captures
+            # them — the deterministic Bahamut parser inside
+            # ``extract_codes`` records handled posts in
+            # ``last_parser_handled_ids`` and the marker MUST be
+            # persisted AFTER the resume insert commits, otherwise the
+            # next cycle's resume query will reselect the post and
+            # re-parse it (the original production-run-120 regression).
+            resume_bahamut_parser_ids = set(
+                getattr(self.llm_filter, "last_parser_handled_ids", set()) or set()
+            )
             metrics["llm_batches"] = metrics.get("llm_batches", 0) + getattr(
                 self.llm_filter, "_batches_count", 0
             )
@@ -3200,6 +3319,27 @@ class CodeBot:
                         "source_post=%s)",
                         code_n, server_n,
                         obs_authority, obs_post_id,
+                    )
+
+            # t_7ba66bcd: persist the Bahamut parser-handled marker for
+            # any post that the LLM filter's deterministic Bahamut
+            # parser emitted (i.e. posts routed through
+            # ``LLMFineFilter.extract_codes`` rather than the inline
+            # Wikiru / Fandom / Pocket Tactics parsers). Same fail-closed
+            # contract as fresh Step 5: the marker only lands AFTER the
+            # canonical / provenance inserts commit. A crash before that
+            # leaves the post eligible (no marker), and the next cycle
+            # re-parses it — the UNIQUE(code, server) index prevents
+            # duplicate publishes even if the parser succeeds twice.
+            for post_id in resume_bahamut_parser_ids:
+                try:
+                    db.mark_parser_handled(post_id, "bahamut")
+                except Exception as exc:  # noqa: BLE001 — never fatal
+                    logger.warning(
+                        "t_7ba66bcd: resume mark_parser_handled failed "
+                        "for Bahamut post_id=%s: %s; the next cycle will "
+                        "re-run the deterministic parser (regression-safe)",
+                        post_id, exc,
                     )
 
         # Layer 3: extracted but unpublished → publisher
@@ -4104,6 +4244,16 @@ class CodeBot:
 
 
 def main():
+    # t_0e2812e2: bounded, non-secret startup build-identity record. Emitted
+    # exactly once per process; subsequent ``run_cycle()`` calls do not
+    # repeat the line. The single source of truth is
+    # ``startup_identity.emit_startup_identity_once`` — it owns the field
+    # allowlist, sanitization, and boundedness. We do NOT enumerate
+    # environment variables, never log credentials, and never crash if
+    # the documented metadata env vars are missing (the line renders
+    # ``unknown`` for each missing field).
+    emit_startup_identity_once(logger=logger)
+
     bot = CodeBot()
 
     # t_f8b16b11 F3: surface cold-start dependency state before the first

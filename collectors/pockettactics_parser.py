@@ -45,6 +45,7 @@ only freshness signal we get, and it's surfaced separately via
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from typing import Optional
@@ -159,7 +160,50 @@ def _extract_window(html: str) -> tuple[str, str]:
     return snippet, drift
 
 
-# ── Public API ─────────────────────────────────────────────────────────────
+# ── Public API ──────────────────────────────────────────────────────────────
+
+
+def canonical_active_codes_sha256(rows: list[dict]) -> str:
+    """Return the canonical SHA-256 hex of the active-code payload.
+
+    The canonical identity is computed deterministically over the
+    sorted ``(code, server)`` pairs with stable separators so two
+    invocations of the deterministic parser on the same active
+    list produce the same hash regardless of source-order or
+    parser-call order. This is the semantic identity the
+    ``PocketTacticsCollector`` stores in the checkpoint under
+    ``last_seen_active_codes_sha256`` — separated from the raw
+    HTML body sha so a dynamic-only mutation (ad injection, share
+    bar, comment region, randomised epoch) does NOT change the
+    semantic identity and the collector can stay quiet.
+
+    Compatibility:
+      * ``code`` is whitespace-trimmed + case-folded (R1999
+        codes are documented uppercase; live-collector case
+        variants are normalised by the existing same-cycle
+        reconciliation layer).
+      * ``server`` is whitespace-trimmed + uppercased.
+      * Empty rows are skipped (whitespace-only code, missing
+        server, etc.) so the identity is stable across a page
+        that accidentally renders an empty ``<li>``.
+
+    Args:
+        rows: deterministic-parser output (the same shape
+            ``parse_pockettactics_page`` returns). An empty list
+            returns the SHA-256 of the empty string — a stable
+            sentinel so the collector can distinguish "no active
+            codes" from "no checkpoint yet".
+    """
+    materialised = sorted(
+        (
+            (str(r.get("code") or "").strip().upper(),
+             str(r.get("server") or "").strip().upper())
+            for r in rows
+        )
+    )
+    materialised = [(c, s) for c, s in materialised if c and s]
+    joined = "\n".join(f"{c}|{s}" for c, s in materialised)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
 def parse_pockettactics_page(html: str, source_url: str = "") -> list[dict]:
@@ -307,4 +351,5 @@ __all__ = [
     "parse_pockettactics_page",
     "extract_page_metadata",
     "to_extraction_results",
+    "canonical_active_codes_sha256",
 ]

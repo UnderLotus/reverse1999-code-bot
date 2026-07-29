@@ -295,6 +295,18 @@ class LLMFineFilter:
         self.last_extraction_failures = []
         self.last_batches_attempted = 0
         self.last_batches_succeeded = 0
+        # t_7ba66bcd: Bahamut deterministic parser-handled post IDs. The
+        # caller (``main.py``) reads this AFTER the insert loop completes
+        # so it can persist a parser-handled completion marker per post.
+        # The marker MUST only land in ``llm_extraction_attempts`` after
+        # the canonical extracted_codes / provenance rows are safely
+        # written; persisting it earlier would turn a crash into permanent
+        # data loss (the post would be skipped on the next cycle while
+        # its codes never made it into the publish queue).
+        # Empty for non-Bahamut inputs — Wikiru / Fandom / Pocket Tactics /
+        # Facebook all run their deterministic pre-parse inline in
+        # ``main.py`` and own their own marker bookkeeping.
+        self.last_parser_handled_ids: set[str] = set()
 
         # ── Step 1: deterministic Bahamut split-section pre-parse ─────────
         # Posts whose id ends in _tw / _jp / _gl are per-server text fragments
@@ -330,6 +342,11 @@ class LLMFineFilter:
         if not remaining_posts:
             # All posts were deterministically parsed; no LLM work needed.
             self._batches_count = 0
+            # t_7ba66bcd: snapshot parser-handled IDs before the
+            # early-return so the caller's mark_parser_handled write
+            # still runs in this branch (every post that the
+            # deterministic parser emitted is handled).
+            self.last_parser_handled_ids = set(parser_handled_ids)
             return parser_results
 
         if not self._client:
@@ -352,6 +369,10 @@ class LLMFineFilter:
                 self.last_batches_attempted = 0
                 self.last_batches_succeeded = 0
                 self._batches_count = 0
+                # t_7ba66bcd: parser-handled snapshot — empty in this
+                # branch because every post fell through to LLM and the
+                # parser emitted zero rows for them.
+                self.last_parser_handled_ids = set(parser_handled_ids)
                 return []
             # Parser handled some posts but other posts still need the LLM.
             # Surface a synthetic failure so the cycle fails-closed; the
@@ -373,6 +394,11 @@ class LLMFineFilter:
             self.last_batches_attempted = 0
             self.last_batches_succeeded = 0
             self._batches_count = 0
+            # t_7ba66bcd: parser-handled snapshot — only the posts the
+            # deterministic parser actually handled (those that emitted
+            # at least one row) are marked, even though the LLM step
+            # surfaces a synthetic failure for the remaining posts.
+            self.last_parser_handled_ids = set(parser_handled_ids)
             return parser_results
 
         all_results: list[dict] = list(parser_results)
@@ -514,6 +540,21 @@ class LLMFineFilter:
                     break
             if not matched:
                 all_results.append(vision_item)
+
+        # t_7ba66bcd: surface Bahamut parser-handled post IDs to the
+        # caller. The main.py insert loop reads this AFTER its insert
+        # has committed, then calls ``db.mark_parser_handled(post_id,
+        # "bahamut")`` per post. Doing the marker write here would be
+        # wrong: a crash between the parser emit and the insert would
+        # leave the post marked "complete" while its extracted_codes /
+        # provenance rows never landed — production would silently drop
+        # every Bahamut code on the next cycle (the original
+        # production-run-120 regression). Snapshotting the IDs into
+        # the instance attribute here is the natural seam — the
+        # deterministic parser results are already in ``all_results``
+        # at this point, and the caller still has to perform the
+        # insert + provenance writes before persisting the marker.
+        self.last_parser_handled_ids = set(parser_handled_ids)
 
         return all_results
 
