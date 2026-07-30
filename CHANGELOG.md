@@ -1,5 +1,47 @@
 # Changelog
 
+## v1.3.2 — 2026-07-30
+
+### English
+
+#### Changed
+
+- Unified the fresh-cycle and resume parser-primary decision paths behind one side-effect-free dispatch helper while retaining source-specific Wikiru, Fandom, Pocket Tactics, Facebook, and LLM fallback behavior.
+- Moved deterministic parser completion markers behind successful canonical-row and provenance persistence in both fresh and resume paths.
+- Made the two live LLM tests explicitly opt-in with `-m integration`; the default suite performs no live network requests and reports them as deselected rather than permanently skipped.
+- Consolidated redundant round-specific, Docker, Bluesky facet, legacy E2E, and test-of-test machinery into smaller canonical behavior tests.
+
+#### Fixed
+
+- Prevented a persistence fault from leaving a parser-handled marker that could hide an uncommitted post from the next resume cycle.
+- Removed stale imports and retired obsolete Twitter-fixture and Bahamut RSS integration coverage whose production paths no longer exist.
+- Aligned unified-dispatch test names and documentation with the exact callable, first-parameter, and outcome-key contracts the assertions prove.
+
+#### Upgrade notes
+
+- No environment, schema, or database migration is required; keep the existing SQLite database and deployment configuration.
+- Run the offline/default suite with `python -m pytest -q`. Run real LLM integration checks only when credentials and network access are intentionally available: `python -m pytest tests/test_integration.py -m integration -v`.
+
+### 繁體中文
+
+#### 變更
+
+- 將 fresh cycle 與 resume 的 parser-primary 判斷收斂至同一個無副作用 dispatch helper，同時保留 Wikiru、Fandom、Pocket Tactics、Facebook 各自的來源語意與 LLM fallback 行為。
+- Fresh 與 resume 路徑都改為先成功持久化 canonical row 與 provenance，再寫入 deterministic parser completion marker。
+- 兩個真實 LLM 測試改為使用 `-m integration` 明確選用；預設測試不會發出 live network request，並以 deselected 取代永久 skipped。
+- 將重複的 round-specific、Docker、Bluesky facet、舊 E2E 與 test-of-test machinery 收斂成較小的 canonical behavior tests。
+
+#### 修正
+
+- 避免 persistence fault 留下 parser-handled marker，導致尚未提交的 post 在下一輪 resume 被錯誤略過。
+- 移除 stale imports，並刪除 production path 已不存在的 Twitter fixture 與 Bahamut RSS integration coverage。
+- 讓 unified-dispatch 測試名稱與說明精確對應 assertions 真正證明的 callable、first parameter 與 outcome keys 契約。
+
+#### 升級注意事項
+
+- 不需要新增環境設定、schema 或 database migration；保留既有 SQLite database 與部署設定。
+- 離線／預設測試使用 `python -m pytest -q`。只有在明確提供 credentials 與 network access 時，才執行真實 LLM integration：`python -m pytest tests/test_integration.py -m integration -v`。
+
 ## v1.3.1 — 2026-07-30
 
 ### English

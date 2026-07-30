@@ -78,6 +78,18 @@ Bahamut is fetched credential-free through Jina Reader using the canonical `Co.p
 
 ## Useful commands
 
+Run the offline default test suite. Live external integration tests are excluded and no network request is made:
+
+```bash
+python -m pytest -q
+```
+
+Run the two real LLM integration tests only when the required credentials and network access are intentionally available:
+
+```bash
+python -m pytest tests/test_integration.py -m integration -v
+```
+
 Run one scheduled bot process in dry-run mode:
 
 ```bash

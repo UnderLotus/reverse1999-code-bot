@@ -58,17 +58,7 @@ from collectors.source_authority import (
 # fallback（Fandom 過期碼用 `include_expired=False` 在 extraction
 # boundary 過濾掉，不進 extracted_codes / publish queue）。
 from collectors import wikiru_parser, fandom_parser
-from collectors.parser_quality import (
-    assess_parser_completeness,
-    REASON_COMPLETE,
-    REASON_EMPTY,
-    REASON_FANDOM_ACTIVE_COUNT_MISMATCH,
-    REASON_FANDOM_ALL_EXPIRED_LEGITIMATE,
-    REASON_FANDOM_EMPTY_AGAINST_HINT,
-    REASON_FANDOM_EXPIRED_COUNT_MISMATCH,
-    REASON_NO_HINT,
-    REASON_WIKIRU_ROW_COUNT_MISMATCH,
-)
+from collectors.parser_quality import assess_parser_completeness
 from filters.coarse_filter import coarse_filter
 from llm.fine_filter import LLMFineFilter
 from publisher.formatter import (
@@ -830,6 +820,196 @@ def _restore_parser_hint(post: dict) -> dict:
     return post
 
 
+# ── t_3800999d: single source of parser-primary dispatch policy ──────────
+# ``main.py`` fresh Step 5 and resume Layer 2 used to carry two parallel
+# copies of the platform dispatch decision tree (Wikiru / Fandom /
+# Pocket Tactics / Facebook / other).  Both copies derived from
+# ``assess_parser_completeness`` for the wiki-class platforms and from
+# ``llm_required`` per row for Facebook, and both concluded by calling
+# ``db.mark_parser_handled`` + bumping the same metric.  The two trees
+# drifted at the Fandom branch (the resume copy multiplies over a
+# raw_json hint-restore step) and at the metric counter (the resume
+# copy never bumped the partial-extractions counter for Facebook).
+#
+# This helper collapses them into one named function.  Both call sites
+# invoke it; the caller keeps the side effects (log line, metric
+# increment, ``mark_parser_handled``), so the helper can stay pure
+# (no DB I/O, no metrics dict writes, no logger calls) and remain
+# trivially testable.
+
+
+def dispatch_parser_primary(post: dict) -> dict:
+    """Decide one post's parser-primary path.
+
+    Args:
+        post: The post dict.  Both fresh Step 5 and resume Layer 2
+            pass the SAME dict shape (collector hint fields live
+            inline on fresh posts; the resume path restores them
+            via ``_restore_parser_hint`` so the helper sees only
+            the populated fields it cares about).
+
+    Returns:
+        A dict with the following keys:
+
+        * ``parser_extractions``: ``list[dict]`` — non-empty only
+          when the parser is healthy and the post short-circuits
+          LLM.  Caller appends these to ``parser_extractions``.
+        * ``to_llm``: ``bool`` — True iff the post must also be
+          pushed to ``llm_candidates``.  When the parser is
+          complete, ``to_llm`` is False; when the parser is empty
+          / incomplete / partial, ``to_llm`` is True.
+        * ``marker_parsername``: ``str | None`` — the label argument
+          for ``db.mark_parser_handled(post_id, marker_parsername)``
+          when the post is fully handled by the parser.  None when
+          the post routes to LLM (fallback) and must NOT be marked.
+        * ``incomplete_reason``: ``str | None`` — the
+          ``assess_parser_completeness`` reason when the parser
+          is incomplete / divergent.  Used by the caller to log
+          a diagnostic line and bump the
+          ``parser_quality_incomplete`` metric.  None when the
+          call is healthy / legacy-no-hint / an unknown platform.
+        * ``partial_row_count``: ``int`` — for Facebook partial
+          rows (anchor present but expiry missing), the number of
+          parser rows to credit against the
+          ``parser_partial_extractions`` metric.  Always 0 for
+          non-Facebook platforms.
+
+    Behavior, per platform:
+
+    * ``wikiru_jp`` / ``fandom_gl`` / ``pockettactics_gl``:
+      run the deterministic parser, call
+      ``assess_parser_completeness(...)`` (which already handles
+      resume-style no-hint posts via ``REASON_NO_HINT`` /
+      ``REASON_FANDOM_ALL_EXPIRED_LEGITIMATE``).  Complete ⇒
+      short-circuit + mark_parser_handled.  Incomplete ⇒
+      no marker, push to LLM with the reason.
+    * ``facebook``: anchor scan.  Every row has ``llm_required==
+      False`` ⇒ short-circuit + mark_parser_handled.  Some rows
+      have ``llm_required==True`` ⇒ push to LLM with the partial
+      row count so the caller can bump the metric.  No anchor
+      ⇒ push to LLM, no metric.
+    * Anything else: push to LLM, no marker, no metric.
+    """
+    platform = (post.get("platform") or "").lower()
+    source_url = post.get("url", "") or ""
+    body = post.get("text", "") or ""
+
+    empty_outcome = {
+        "parser_extractions": [],
+        "to_llm": True,
+        "marker_parsername": None,
+        "incomplete_reason": None,
+        "partial_row_count": 0,
+    }
+
+    if platform == "wikiru_jp":
+        rows = wikiru_parser.parse_wikiru_page(body, source_url=source_url)
+        quality = assess_parser_completeness(
+            platform="wikiru_jp",
+            rows=rows,
+            collector_hint=post,
+            source_url=source_url,
+        )
+        if quality.complete:
+            return {
+                "parser_extractions": wikiru_parser.to_extraction_results(
+                    rows, post,
+                ),
+                "to_llm": False,
+                "marker_parsername": "wikiru",
+                "incomplete_reason": None,
+                "partial_row_count": 0,
+            }
+        return {
+            "parser_extractions": [],
+            "to_llm": True,
+            "marker_parsername": None,
+            "incomplete_reason": quality.reason,
+            "partial_row_count": 0,
+        }
+
+    if platform == "fandom_gl":
+        rows = fandom_parser.parse_fandom_page(body, source_url=source_url)
+        quality = assess_parser_completeness(
+            platform="fandom_gl",
+            rows=rows,
+            collector_hint=post,
+            source_url=source_url,
+        )
+        if quality.complete:
+            return {
+                "parser_extractions": fandom_parser.to_extraction_results(
+                    rows, post, include_expired=False,
+                ),
+                "to_llm": False,
+                "marker_parsername": "fandom",
+                "incomplete_reason": None,
+                "partial_row_count": 0,
+            }
+        return {
+            "parser_extractions": [],
+            "to_llm": True,
+            "marker_parsername": None,
+            "incomplete_reason": quality.reason,
+            "partial_row_count": 0,
+        }
+
+    if platform == "pockettactics_gl":
+        rows = pockettactics_parser.parse_pockettactics_page(
+            body, source_url=source_url,
+        )
+        quality = assess_parser_completeness(
+            platform="pockettactics_gl",
+            rows=rows,
+            collector_hint=post,
+            source_url=source_url,
+        )
+        if quality.complete:
+            return {
+                "parser_extractions": (
+                    pockettactics_parser.to_extraction_results(rows, post)
+                ),
+                "to_llm": False,
+                "marker_parsername": "pockettactics",
+                "incomplete_reason": None,
+                "partial_row_count": 0,
+            }
+        return {
+            "parser_extractions": [],
+            "to_llm": True,
+            "marker_parsername": None,
+            "incomplete_reason": quality.reason,
+            "partial_row_count": 0,
+        }
+
+    if platform == "facebook":
+        rows = parse_facebook_post(body, source_url=source_url)
+        if rows and not any(r.get("llm_required") for r in rows):
+            return {
+                "parser_extractions": facebook_to_extraction_results(
+                    rows, post,
+                ),
+                "to_llm": False,
+                "marker_parsername": "facebook",
+                "incomplete_reason": None,
+                "partial_row_count": 0,
+            }
+        # Partial rows (some llm_required=True) or zero rows.
+        # Original behavior: push to LLM; partial rows bump
+        # ``parser_partial_extractions`` by len(rows).  Empty
+        # rows adds zero to the metric.
+        return {
+            "parser_extractions": [],
+            "to_llm": True,
+            "marker_parsername": None,
+            "incomplete_reason": None,
+            "partial_row_count": len(rows),
+        }
+
+    # Unknown platform → fall back to LLM.
+    return empty_outcome
+
+
 # ── t_a212d9d6 Fix #2 + #1: build trusted raw-post context lookup ─────────
 # Per the audit (item 2): ``parser_extractions`` and LLM extraction dicts
 # omit ``platform``; the existing ``authority_for_platform(item.get('platform',''))``
@@ -1349,221 +1529,52 @@ class CodeBot:
             )
 
             # ── Step 5: LLM fine filter ───────────────────────────────────────
-            # t_80117418: parser-primary 路徑 — wikiru_jp / fandom_gl
-            # 平台先走 deterministic parser，0 row 才丟 LLM fallback。
-            # 原因（per docs/research_v1_improvements.md §主題 3 §2/§3）：
-            # * Wikiru 整頁 HTML 雜訊多（navigation / 履歴 / comment），
-            #   LLM 容易誤判；deterministic parser 鎖定「交換コード」anchor
-            #   之後的表格，過濾掉非 redemption-code 區段。
-            # * Fandom expired row 必須在 extraction boundary 過濾掉，
-            #   不進 extracted_codes / publish queue — parser 走
-            #   ``include_expired=False`` 直接過濾 expired status 的 row。
-            # 兩條補充來源 OK 但 parser 0 row 才丟回 LLM，否則 LLM
-            # 額度不浪費在 wiki table 已解出的內容上。
+            # t_3800999d: parser-primary / completion-marker / partial-row
+            # dispatch is the SAME across fresh Step 5 and resume Layer 2;
+            # the decision tree lives in ``dispatch_parser_primary(post)``
+            # (defined above).  Both call sites apply the helper's outcome
+            # and the helper's contract keeps the existing side effects
+            # (DB marker, log, metric, parser_extractions / llm_candidates
+            # appends) semantically identical.
             parser_extractions: list[dict] = []
             llm_candidates: list[dict] = []
+            # t_cdaf93c5 B1: collect parser-handled marker INTENT in the
+            # dispatch loop rather than calling ``db.mark_parser_handled``
+            # immediately. The marker write belongs AFTER the canonical
+            # winner insert + provenance recording commit — a fault in
+            # either persistence step must NOT leave a post falsely
+            # marked complete (the audit's durable-before-complete
+            # contract). The intent tuple ``(post_id, parser_label)`` is
+            # flushed in the same AFTER-insert block where
+            # ``bahamut_parser_ids`` markers are written below.
+            parser_marker_intents: list[tuple[str, str]] = []
             if candidates:
                 for post in candidates:
-                    platform = (post.get("platform") or "").lower()
-                    if platform == "wikiru_jp":
-                        rows = wikiru_parser.parse_wikiru_page(
-                            post.get("text", "") or "",
-                            source_url=post.get("url", "") or "",
+                    out = dispatch_parser_primary(post)
+                    if out["parser_extractions"]:
+                        parser_extractions.extend(out["parser_extractions"])
+                    if out["partial_row_count"]:
+                        metrics["parser_partial_extractions"] = (
+                            metrics.get("parser_partial_extractions", 0)
+                            + out["partial_row_count"]
                         )
-                        # t_22a7356d W3: parser-primary completeness
-                        # guard.  ``if rows`` alone treats every
-                        # non-empty parser output as complete; that lets
-                        # a wiki structure drift (anchor moved, code
-                        # table truncated to 1 row when the collector
-                        # hint said N) silently bypass LLM.  The guard
-                        # also refuses to ``mark_parser_handled`` when
-                        # the parser hint disagrees with the parser's
-                        # own row count, so the next cycle's resume
-                        # query will re-fetch this post instead of
-                        # marking it done.
-                        quality = assess_parser_completeness(
-                            platform="wikiru_jp",
-                            rows=rows,
-                            collector_hint=post,
-                            source_url=post.get("url", "") or "",
+                    if out["to_llm"]:
+                        llm_candidates.append(post)
+                    if out["marker_parsername"]:
+                        parser_marker_intents.append(
+                            (post.get("id", ""), out["marker_parsername"]),
                         )
-                        if quality.reason in (
-                            REASON_COMPLETE,
-                            REASON_NO_HINT,
-                            REASON_FANDOM_ALL_EXPIRED_LEGITIMATE,
-                        ):
-                            parser_extractions.extend(
-                                wikiru_parser.to_extraction_results(rows, post)
-                            )
-                            # t_2fc51d55: record a parser-handled completion
-                            # marker so the next cycle's resume query skips
-                            # this post. Without this, ``get_coarse_passed_unprocessed()``
-                            # would re-fetch it on every cycle and re-run
-                            # the parser, attempting duplicate
-                            # ``extracted_codes`` inserts.
-                            db.mark_parser_handled(
-                                post.get("id", ""), "wikiru",
-                            )
-                            continue
-                        # Incomplete / fallback path — do NOT
-                        # mark_parser_handled, push to LLM, log the
-                        # reason so audit can correlate.
+                    if out["incomplete_reason"]:
                         logger.warning(
-                            "t_22a7356d W3 Wikiru parser incomplete "
+                            "t_22a7356d W3 %s parser incomplete "
                             "for post_id=%s reason=%s; falling back "
-                            "to LLM (no mark_parser_handled). detail=%s",
-                            post.get("id", ""), quality.reason,
-                            quality.detail,
+                            "to LLM (no mark_parser_handled).",
+                            (post.get("platform") or "").lower(),
+                            post.get("id", ""), out["incomplete_reason"],
                         )
                         metrics["parser_quality_incomplete"] = (
                             metrics.get("parser_quality_incomplete", 0) + 1
                         )
-                        llm_candidates.append(post)
-                    elif platform == "fandom_gl":
-                        rows = fandom_parser.parse_fandom_page(
-                            post.get("text", "") or "",
-                            source_url=post.get("url", "") or "",
-                        )
-                        # t_22a7356d W3: same completeness guard as
-                        # Wikiru. ``include_expired=False`` strips the
-                        # expired rows from extractions but the parser
-                        # still emits them; the guard accounts for this
-                        # legitimately empty-extraction case via
-                        # REASON_FANDOM_ALL_EXPIRED_LEGITIMATE.
-                        quality = assess_parser_completeness(
-                            platform="fandom_gl",
-                            rows=rows,
-                            collector_hint=post,
-                            source_url=post.get("url", "") or "",
-                        )
-                        if quality.reason in (
-                            REASON_COMPLETE,
-                            REASON_NO_HINT,
-                            REASON_FANDOM_ALL_EXPIRED_LEGITIMATE,
-                        ):
-                            # include_expired=False: 過期 row 在此被
-                            # 過濾掉，不會進 parser_extractions、
-                            # 不會被 db.insert_extracted_code 接收、
-                            # 不會進 publish queue。
-                            parser_extractions.extend(
-                                fandom_parser.to_extraction_results(
-                                    rows, post, include_expired=False,
-                                )
-                            )
-                            # t_2fc51d55: completion marker is written
-                            # whenever the parser returned a non-empty
-                            # row set, even if every row was expired and
-                            # ``include_expired=False`` filtered them all
-                            # out. Re-running the parser would still
-                            # produce the same row set and try to insert
-                            # the same codes — the post has been
-                            # deterministically handled either way.
-                            db.mark_parser_handled(
-                                post.get("id", ""), "fandom",
-                            )
-                            continue
-                        # Incomplete / hint-divergence — do NOT
-                        # mark_parser_handled, push to LLM, log the
-                        # reason so audit can correlate.
-                        logger.warning(
-                            "t_22a7356d W3 Fandom parser incomplete "
-                            "for post_id=%s reason=%s; falling back "
-                            "to LLM (no mark_parser_handled). detail=%s",
-                            post.get("id", ""), quality.reason,
-                            quality.detail,
-                        )
-                        metrics["parser_quality_incomplete"] = (
-                            metrics.get("parser_quality_incomplete", 0) + 1
-                        )
-                        llm_candidates.append(post)
-                    elif platform == "pockettactics_gl":
-                        # t_e99d6284: Pocket Tactics GL parser-primary
-                        # extraction. Deterministic parser anchors on
-                        # ``Here are all of the new Reverse: 1999 codes``
-                        # and emits one entry per active code. Pocket
-                        # Tactics pages carry no per-code expiry, so the
-                        # parser emits empty expiry_hint — the
-                        # freshness gate is the page-wide
-                        # ``article:modified_time`` (kept in the
-                        # collector's checkpoint, not the per-row data).
-                        # The completeness guard still fires on
-                        # _pockettactics_parser_rows mismatch (e.g.
-                        # wiki structure drift).
-                        rows = pockettactics_parser.parse_pockettactics_page(
-                            post.get("text", "") or "",
-                            source_url=post.get("url", "") or "",
-                        )
-                        quality = assess_parser_completeness(
-                            platform="pockettactics_gl",
-                            rows=rows,
-                            collector_hint=post,
-                            source_url=post.get("url", "") or "",
-                        )
-                        if quality.reason in (
-                            REASON_COMPLETE,
-                            REASON_NO_HINT,
-                        ):
-                            parser_extractions.extend(
-                                pockettactics_parser.to_extraction_results(
-                                    rows, post,
-                                )
-                            )
-                            db.mark_parser_handled(
-                                post.get("id", ""), "pockettactics",
-                            )
-                            continue
-                        logger.warning(
-                            "t_e99d6284 Pocket Tactics parser incomplete "
-                            "for post_id=%s reason=%s; falling back "
-                            "to LLM (no mark_parser_handled). detail=%s",
-                            post.get("id", ""), quality.reason,
-                            quality.detail,
-                        )
-                        metrics["parser_quality_incomplete"] = (
-                            metrics.get("parser_quality_incomplete", 0) + 1
-                        )
-                        llm_candidates.append(post)
-                    elif platform == "facebook":
-                        # t_e99d6284: Facebook TW parser-primary
-                        # extraction. The deterministic parser anchors
-                        # on ``請收下補給福利：<CODE>`` +
-                        # ``兌換截止期限：YYYY/M/D HH:MM``. When the
-                        # expiry anchor is missing the parser sets
-                        # ``llm_required=True`` on the row; we then
-                        # push the post to LLM so it can fill in the
-                        # expiry, and use the parser's partial
-                        # extraction as the deterministic fallback if
-                        # the LLM round-trip times out.
-                        rows = parse_facebook_post(
-                            post.get("text", "") or "",
-                            source_url=post.get("url", "") or "",
-                        )
-                        if rows and not any(r.get("llm_required") for r in rows):
-                            # Deterministic extraction is complete —
-                            # short-circuit, no LLM round-trip needed.
-                            parser_extractions.extend(
-                                facebook_to_extraction_results(rows, post)
-                            )
-                            db.mark_parser_handled(
-                                post.get("id", ""), "facebook",
-                            )
-                            continue
-                        if rows:
-                            # Parser produced partial rows (code but no
-                            # expiry, or vice versa). Push the post to
-                            # LLM so the existing fine_filter can fill
-                            # in the missing fields; the parser rows
-                            # are kept as a deterministic fallback in
-                            # case the LLM times out (Step 7 dedups on
-                            # ``(code, server)`` so the LLM-extracted
-                            # row supersedes the partial parser row).
-                            metrics["parser_partial_extractions"] = (
-                                metrics.get("parser_partial_extractions", 0)
-                                + len(rows)
-                            )
-                        llm_candidates.append(post)
-                    else:
-                        llm_candidates.append(post)
             if llm_candidates:
                 extracted = self.llm_filter.extract_codes(llm_candidates)
             else:
@@ -1926,6 +1937,44 @@ class CodeBot:
                     "%d Bahamut post(s) AFTER insert; next cycle's resume "
                     "query will skip them",
                     marked,
+                )
+
+            # t_cdaf93c5 B1: persist Wikiru / Fandom / Pocket Tactics /
+            # Facebook parser-handled markers in the same AFTER-insert
+            # block as the Bahamut markers above. The dispatch loop
+            # collected ``(post_id, parser_label)`` intents without
+            # committing any marker — only now, after every canonical
+            # winner insert + provenance write for the cycle has
+            # committed, do we record the marker rows. A fault in any
+            # prior persistence step leaves the marker count at 0 for
+            # that post, so the next cycle reselects the post and the
+            # parser / UNIQUE(code, server) index guard the dedup.
+            parser_markers_written = 0
+            for post_id, parser_label in parser_marker_intents:
+                if not post_id:
+                    continue
+                try:
+                    db.mark_parser_handled(post_id, parser_label)
+                    parser_markers_written += 1
+                except Exception as exc:  # noqa: BLE001 — observability, never fatal
+                    logger.warning(
+                        "t_cdaf93c5 B1: mark_parser_handled failed for "
+                        "%s post_id=%s: %s; the next cycle will re-run "
+                        "the deterministic parser (regression-safe, "
+                        "no data loss)",
+                        parser_label, post_id, exc,
+                    )
+            if parser_markers_written:
+                metrics["parser_markers_written"] = (
+                    metrics.get("parser_markers_written", 0)
+                    + parser_markers_written
+                )
+                logger.info(
+                    "t_cdaf93c5 B1: persisted parser-handled marker for "
+                    "%d Wikiru/Fandom/PocketTactics/Facebook post(s) "
+                    "AFTER insert + provenance; next cycle's resume "
+                    "query will skip them",
+                    parser_markers_written,
                 )
 
             # ── Step 6: Expire old codes ──────────────────────────────────────
@@ -2924,20 +2973,24 @@ class CodeBot:
                 len(needing_llm),
             )
             # t_9a37bfee: parser-primary dispatch mirrors the fresh
-            # Step 5 block above. Each coarse-passed post is split
-            # by ``platform``:
-            #   * ``wikiru_jp`` → ``wikiru_parser.parse_wikiru_page``;
-            #     non-empty rows feed ``wikiru_parser.to_extraction_results``
-            #     and skip LLM. Empty rows fall back to LLM.
-            #   * ``fandom_gl`` → ``fandom_parser.parse_fandom_page``;
-            #     non-empty rows feed ``fandom_parser.to_extraction_results``
-            #     with ``include_expired=False`` (expired rows filtered
-            #     at the parser boundary — they never enter
-            #     ``extracted_codes`` or the publish queue) and skip LLM.
-            #     Empty rows fall back to LLM.
-            #   * other platforms → unchanged LLM resume behavior.
+            # Step 5 block above. In t_3800999d the dispatch has been
+            # collapsed into the single ``dispatch_parser_primary(post)``
+            # helper so both call sites share the same decision tree;
+            # the resume path only differs by first restoring the
+            # collector hint from ``raw_json`` (handled below) and by
+            # tracking the per-cycle metrics.
             parser_extractions: list[dict] = []
             llm_candidates: list[dict] = []
+            # t_cdaf93c5 B1: collect parser-handled marker INTENT in
+            # the dispatch loop rather than calling
+            # ``db.mark_parser_handled`` immediately. The marker write
+            # belongs AFTER the canonical winner insert + provenance
+            # recording commit — a fault in either persistence step
+            # must NOT leave a post falsely marked complete. The intent
+            # tuple ``(post_id, parser_label)`` is flushed in the same
+            # AFTER-insert block where ``resume_bahamut_parser_ids``
+            # markers are written further below.
+            resume_parser_marker_intents: list[tuple[str, str]] = []
             for post in needing_llm:
                 # t_0d202474: resume Layer 2 從 ``raw_posts`` 讀回
                 # 的 post 沒有 collector hint（hint 是 collector transient
@@ -2948,151 +3001,31 @@ class CodeBot:
                 # Step 5 等價）；hint 缺失時自然退到 REASON_NO_HINT
                 # legacy short-circuit（既有契約）。
                 _restore_parser_hint(post)
-                platform = (post.get("platform") or "").lower()
-                if platform == "wikiru_jp":
-                    rows = wikiru_parser.parse_wikiru_page(
-                        post.get("text", "") or "",
-                        source_url=post.get("url", "") or "",
+                out = dispatch_parser_primary(post)
+                if out["parser_extractions"]:
+                    parser_extractions.extend(out["parser_extractions"])
+                if out["partial_row_count"]:
+                    metrics["parser_partial_extractions"] = (
+                        metrics.get("parser_partial_extractions", 0)
+                        + out["partial_row_count"]
                     )
-                    # t_22a7356d W3: completeness guard, same as fresh
-                    # Step 5. Resume re-fetched posts usually do NOT
-                    # carry the collector hint fields, so the guard
-                    # degrades to ``complete=True`` for those (legacy
-                    # short-circuit preserved).
-                    quality = assess_parser_completeness(
-                        platform="wikiru_jp",
-                        rows=rows,
-                        collector_hint=post,
-                        source_url=post.get("url", "") or "",
+                if out["to_llm"]:
+                    llm_candidates.append(post)
+                if out["marker_parsername"]:
+                    resume_parser_marker_intents.append(
+                        (post.get("id", ""), out["marker_parsername"]),
                     )
-                    if quality.reason in (
-                        REASON_COMPLETE,
-                        REASON_NO_HINT,
-                        REASON_FANDOM_ALL_EXPIRED_LEGITIMATE,
-                    ):
-                        parser_extractions.extend(
-                            wikiru_parser.to_extraction_results(rows, post)
-                        )
-                        # t_2fc51d55: completion marker. Without this,
-                        # ``get_coarse_passed_unprocessed()`` returns the
-                        # same post on every cycle, re-running the parser
-                        # and attempting duplicate ``extracted_codes``
-                        # inserts. The ``code+server`` unique index
-                        # protects DB integrity but wastes work and
-                        # pollutes logs with duplicate-key warnings.
-                        db.mark_parser_handled(
-                            post.get("id", ""), "wikiru",
-                        )
-                        continue
+                if out["incomplete_reason"]:
                     logger.warning(
-                        "t_22a7356d W3 resume Wikiru parser incomplete "
+                        "t_22a7356d W3 resume %s parser incomplete "
                         "for post_id=%s reason=%s; falling back to LLM "
-                        "(no mark_parser_handled). detail=%s",
-                        post.get("id", ""), quality.reason, quality.detail,
+                        "(no mark_parser_handled).",
+                        (post.get("platform") or "").lower(),
+                        post.get("id", ""), out["incomplete_reason"],
                     )
                     metrics["parser_quality_incomplete"] = (
                         metrics.get("parser_quality_incomplete", 0) + 1
                     )
-                    llm_candidates.append(post)
-                elif platform == "fandom_gl":
-                    rows = fandom_parser.parse_fandom_page(
-                        post.get("text", "") or "",
-                        source_url=post.get("url", "") or "",
-                    )
-                    # t_22a7356d W3: same completeness guard as Wikiru.
-                    quality = assess_parser_completeness(
-                        platform="fandom_gl",
-                        rows=rows,
-                        collector_hint=post,
-                        source_url=post.get("url", "") or "",
-                    )
-                    if quality.reason in (
-                        REASON_COMPLETE,
-                        REASON_NO_HINT,
-                        REASON_FANDOM_ALL_EXPIRED_LEGITIMATE,
-                    ):
-                        # include_expired=False: 過期 row 在 parser
-                        # boundary 就被過濾掉，不會被
-                        # db.insert_extracted_code 接收、不會進
-                        # extracted_codes / get_unpublished_codes()。
-                        parser_extractions.extend(
-                            fandom_parser.to_extraction_results(
-                                rows, post, include_expired=False,
-                            )
-                        )
-                        # t_2fc51d55: completion marker. Critical for
-                        # the Fandom expired-only case: parser returns
-                        # rows but ``include_expired=False`` strips them
-                        # all → 0 extractions → no ``extracted_codes``
-                        # row → no LLM attempt → next cycle's
-                        # ``get_coarse_passed_unprocessed()`` would
-                        # loop forever. The marker is written
-                        # unconditionally after a non-empty parser
-                        # return so the post is skipped from then on.
-                        db.mark_parser_handled(
-                            post.get("id", ""), "fandom",
-                        )
-                        continue
-                    logger.warning(
-                        "t_22a7356d W3 resume Fandom parser incomplete "
-                        "for post_id=%s reason=%s; falling back to LLM "
-                        "(no mark_parser_handled). detail=%s",
-                        post.get("id", ""), quality.reason, quality.detail,
-                    )
-                    metrics["parser_quality_incomplete"] = (
-                        metrics.get("parser_quality_incomplete", 0) + 1
-                    )
-                    llm_candidates.append(post)
-                elif platform == "pockettactics_gl":
-                    # t_8c82b997 round-5 Blocker 4: Pocket Tactics
-                    # resume Layer 2 must use the deterministic
-                    # parser-primary path (same as fresh Step 5) so a
-                    # healthy PT post does NOT consume LLM quota on
-                    # resume. Pre-fix routed every PT post to LLM in
-                    # resume, silently increasing cost and breaking
-                    # the "zero LLM for healthy PT" contract.
-                    rows = pockettactics_parser.parse_pockettactics_page(
-                        post.get("text", "") or "",
-                        source_url=post.get("url", "") or "",
-                    )
-                    quality = assess_parser_completeness(
-                        platform="pockettactics_gl",
-                        rows=rows,
-                        collector_hint=post,
-                        source_url=post.get("url", "") or "",
-                    )
-                    if quality.reason in (
-                        REASON_COMPLETE,
-                        REASON_NO_HINT,
-                    ):
-                        parser_extractions.extend(
-                            pockettactics_parser.to_extraction_results(
-                                rows, post,
-                            )
-                        )
-                        # t_2fc51d55 / round-5: completion marker so
-                        # the next cycle's
-                        # ``get_coarse_passed_unprocessed()`` skips
-                        # the post. Critical for the fail-closed
-                        # contract — without the marker the same
-                        # healthy PT post would be returned forever.
-                        db.mark_parser_handled(
-                            post.get("id", ""), "pockettactics",
-                        )
-                        continue
-                    logger.warning(
-                        "t_8c82b997 round-5 resume Pocket Tactics "
-                        "parser incomplete for post_id=%s reason=%s; "
-                        "falling back to LLM (no mark_parser_handled). "
-                        "detail=%s",
-                        post.get("id", ""), quality.reason, quality.detail,
-                    )
-                    metrics["parser_quality_incomplete"] = (
-                        metrics.get("parser_quality_incomplete", 0) + 1
-                    )
-                    llm_candidates.append(post)
-                else:
-                    llm_candidates.append(post)
             if llm_candidates:
                 extracted = self.llm_filter.extract_codes(llm_candidates)
             else:
@@ -3341,6 +3274,44 @@ class CodeBot:
                         "re-run the deterministic parser (regression-safe)",
                         post_id, exc,
                     )
+
+            # t_cdaf93c5 B1: persist the Wikiru / Fandom / Pocket
+            # Tactics / Facebook parser-handled marker intents in the
+            # same AFTER-insert block. The dispatch loop above
+            # collected ``(post_id, parser_label)`` tuples without
+            # committing any marker; we flush them here, after every
+            # canonical winner insert + provenance recording for the
+            # resume batch has committed. A fault in any prior
+            # persistence step leaves the marker count at 0 for that
+            # post so the next cycle reselects it (the parser /
+            # UNIQUE(code, server) index guard the dedup).
+            resume_parser_markers_written = 0
+            for post_id, parser_label in resume_parser_marker_intents:
+                if not post_id:
+                    continue
+                try:
+                    db.mark_parser_handled(post_id, parser_label)
+                    resume_parser_markers_written += 1
+                except Exception as exc:  # noqa: BLE001 — never fatal
+                    logger.warning(
+                        "t_cdaf93c5 B1: resume mark_parser_handled "
+                        "failed for %s post_id=%s: %s; the next cycle "
+                        "will re-run the deterministic parser "
+                        "(regression-safe, no data loss)",
+                        parser_label, post_id, exc,
+                    )
+            if resume_parser_markers_written:
+                metrics["parser_markers_written"] = (
+                    metrics.get("parser_markers_written", 0)
+                    + resume_parser_markers_written
+                )
+                logger.info(
+                    "t_cdaf93c5 B1: persisted parser-handled marker for "
+                    "%d resume Wikiru/Fandom/PocketTactics/Facebook "
+                    "post(s) AFTER insert + provenance; next cycle's "
+                    "resume query will skip them",
+                    resume_parser_markers_written,
+                )
 
         # Layer 3: extracted but unpublished → publisher
         # Per t_fcd26825: route through the same cross-server composite path

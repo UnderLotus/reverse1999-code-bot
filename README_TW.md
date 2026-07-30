@@ -78,6 +78,18 @@ PUBLISH_DRY_RUN=true python main.py
 
 ## 常用指令
 
+執行離線的預設測試。Live external integration tests 會被排除，且不會發出 network request：
+
+```bash
+python -m pytest -q
+```
+
+只有在明確提供所需 credentials 與 network access 時，才執行兩個真實 LLM integration tests：
+
+```bash
+python -m pytest tests/test_integration.py -m integration -v
+```
+
 以 dry-run mode 啟動排程 bot：
 
 ```bash
