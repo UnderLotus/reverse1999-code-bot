@@ -1,5 +1,39 @@
 # Changelog
 
+## v1.3.3 — 2026-08-10
+
+### English
+
+#### Fixed
+
+- Made Bahamut baseline-delta text a lossless parser codec so multiple new rows retain their boundaries, order, and per-code expiry metadata instead of being concatenated or dropped.
+- Added exact parser/render round-trip validation at the baseline filter boundary; any future representation drift now fails closed before checkpoint advancement.
+- Refreshed filtered-post content hashes and added per-server baseline/emitted row counts for recovery diagnostics.
+- Corrected expired-queue and parser/LLM attribution metrics, and replaced the unbounded Bahamut checkpoint dump with a concise operational summary.
+- Documented metadata-aware Docker builds so production startup identity no longer defaults to `unknown` when the deployment command is followed.
+
+#### Upgrade notes
+
+- No environment, schema, or database migration is required.
+- Keep the existing SQLite database and Bahamut checkpoint. The first successful cycle can recover codes still present in the maintained first-floor list without replaying migration-baseline codes.
+- If an existing deployment env file was copied from an older `.env.example`, remove its active `R1999_RELEASE_VERSION`, `R1999_GIT_COMMIT`, and `R1999_BUILD_TIMESTAMP` lines before recreating the container; otherwise they override the image metadata.
+
+### 繁體中文
+
+#### 修正
+
+- 將 Bahamut baseline delta 文字改為無損 parser codec，讓多筆新碼保留各自的 row boundary、順序及期限資訊，不再被串成一筆或因總長超限而丟棄。
+- 在 baseline filter 邊界加入完整 parser/render round-trip 驗證；未來若表示格式漂移，會在 checkpoint 推進前 fail-closed。
+- 同步更新過濾後 post 的 content hash，並新增各 server baseline／emitted row 數量日誌，方便復原診斷。
+- 修正 expired queue 與 parser／LLM 歸屬統計，並以精簡 operational summary 取代無上限的 Bahamut checkpoint dump。
+- 補齊帶有 build metadata 的 Docker 部署指令，依文件部署時 startup identity 不再預設為 `unknown`。
+
+#### 升級注意事項
+
+- 不需要新增環境設定、schema 或 database migration。
+- 保留現有 SQLite database 與 Bahamut checkpoint。第一次成功 cycle 會追回仍存在於首樓維護清單中的兌換碼，同時不重播 migration baseline 舊碼。
+- 若現有部署 env file 是從舊版 `.env.example` 複製，recreate container 前請刪除其中啟用中的 `R1999_RELEASE_VERSION`、`R1999_GIT_COMMIT`、`R1999_BUILD_TIMESTAMP`；否則它們會覆蓋 image metadata。
+
 ## v1.3.2 — 2026-07-30
 
 ### English

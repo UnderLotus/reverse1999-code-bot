@@ -231,6 +231,12 @@ class LLMFineFilter:
         self.last_extraction_failures: list[dict] = []
         self.last_batches_attempted: int = 0
         self.last_batches_succeeded: int = 0
+        # Per-call attribution counters. Bahamut split sections enter this
+        # class through the LLM dispatch boundary but are normally handled by
+        # the deterministic parser before any model request is made.
+        self.last_bahamut_parser_rows: int = 0
+        self.last_llm_input_posts: int = 0
+        self.last_llm_result_rows: int = 0
 
     @staticmethod
     def _build_client(base_url: str, api_key: str, timeout: float | None = None):
@@ -295,6 +301,9 @@ class LLMFineFilter:
         self.last_extraction_failures = []
         self.last_batches_attempted = 0
         self.last_batches_succeeded = 0
+        self.last_bahamut_parser_rows = 0
+        self.last_llm_input_posts = 0
+        self.last_llm_result_rows = 0
         # t_7ba66bcd: Bahamut deterministic parser-handled post IDs. The
         # caller (``main.py``) reads this AFTER the insert loop completes
         # so it can persist a parser-handled completion marker per post.
@@ -338,6 +347,9 @@ class LLMFineFilter:
                     post.get("id", ""),
                 )
             remaining_posts.append(post)
+
+        self.last_bahamut_parser_rows = len(parser_results)
+        self.last_llm_input_posts = len(remaining_posts)
 
         if not remaining_posts:
             # All posts were deterministically parsed; no LLM work needed.
@@ -540,6 +552,11 @@ class LLMFineFilter:
                     break
             if not matched:
                 all_results.append(vision_item)
+
+        # Count the final non-parser result rows after multimodal merging.
+        # Vision output that enriches an existing row does not create a second
+        # row; a new vision-only result does.
+        self.last_llm_result_rows = len(all_results) - len(parser_results)
 
         # t_7ba66bcd: surface Bahamut parser-handled post IDs to the
         # caller. The main.py insert loop reads this AFTER its insert

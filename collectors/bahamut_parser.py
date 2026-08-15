@@ -195,6 +195,60 @@ def parse_bahamut_section(section_text: str, server: str) -> list[dict]:
     return results
 
 
+def render_bahamut_rows(rows: list[dict], server: str) -> str:
+    """Render parsed rows into the canonical line grammar accepted by the parser.
+
+    Baseline filtering operates on structured rows, but the durable pipeline and
+    resume path persist post text.  This renderer is the lossless bridge between
+    those representations: every logical row gets an explicit boundary so two
+    adjacent codes cannot be mistaken for JP line-wrap fragments.
+
+    The caller should enforce the codec invariant after rendering::
+
+        parse_bahamut_section(render_bahamut_rows(rows, server), server) == rows
+
+    ``expiry_hint=''`` is represented by a blank boundary, while the parser's
+    normalized no-expiry marker is preserved as ``-``.  Date and date-range
+    hints are preserved verbatim.
+    """
+    lines: list[str] = []
+    for index, row in enumerate(rows):
+        code = str(row.get("code") or "").strip()
+        row_server = str(row.get("server") or "")
+        expiry_hint = str(row.get("expiry_hint") or "").strip()
+        expiry_format = str(row.get("expiry_format") or "")
+
+        if not code:
+            raise ValueError(f"row {index} has an empty code")
+        if row_server != server:
+            raise ValueError(
+                f"row {index} server mismatch: {row_server!r} != {server!r}"
+            )
+        if _classify_line(code, server) not in ("code_t1", "code_t2"):
+            raise ValueError(f"row {index} code is not renderable: {code!r}")
+
+        if expiry_format == "date":
+            if not _DATE_RE.match(expiry_hint):
+                raise ValueError(f"row {index} has an invalid date hint")
+            boundary = expiry_hint
+        elif expiry_format == "date_range":
+            if not _DATE_RANGE_RE.match(expiry_hint):
+                raise ValueError(f"row {index} has an invalid date-range hint")
+            boundary = expiry_hint
+        elif expiry_format == "none":
+            if expiry_hint not in ("", "-"):
+                raise ValueError(f"row {index} has an invalid no-expiry hint")
+            boundary = expiry_hint
+        else:
+            raise ValueError(
+                f"row {index} has an unsupported expiry format: {expiry_format!r}"
+            )
+
+        lines.extend((code, boundary))
+
+    return "\n".join(lines)
+
+
 def to_extraction_results(
     pairs: list[dict],
     post: dict,
@@ -267,6 +321,7 @@ SERVER_KEYS = ("TW", "JP", "GL")
 
 __all__ = [
     "parse_bahamut_section",
+    "render_bahamut_rows",
     "to_extraction_results",
     "SERVER_KEYS",
     "_classify_line",

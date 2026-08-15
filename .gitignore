@@ -50,6 +50,9 @@ tmp/
 *.old
 backups/
 
+# ── Local coding-agent artifacts ─────────────────────────────────────────────
+.commandcode/
+
 # ── Editor / OS swap and metadata ────────────────────────────────────────────
 *.swp
 *.swo

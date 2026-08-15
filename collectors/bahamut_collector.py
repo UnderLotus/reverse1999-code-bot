@@ -27,7 +27,10 @@ import requests
 from bs4 import BeautifulSoup
 
 import config
-from collectors.bahamut_parser import parse_bahamut_section
+from collectors.bahamut_parser import (
+    parse_bahamut_section,
+    render_bahamut_rows,
+)
 from collectors.retry import (
     TRANSIENT_EXCEPTIONS,
     fetch_with_retry,
@@ -614,16 +617,39 @@ def _filter_post_codes_against_baseline(
             row for row in rows
             if (server, str(row.get("code") or "")) not in baseline_keys
         ]
+        suppressed_rows = len(rows) - len(new_rows)
+        logger.info(
+            "Bahamut baseline delta %s: total_rows=%d "
+            "baseline_rows=%d emitted_rows=%d",
+            server,
+            len(rows),
+            suppressed_rows,
+            len(new_rows),
+        )
         if not new_rows:
             continue
-        kept_text = "\n".join(
-            str(row.get("code") or "") for row in new_rows
-        )
-        # Preserve required post shape; downstream parser will
-        # re-parse from this trimmed text and the
-        # ``_bahamut_parser_rows`` counter is refreshed below.
+
+        try:
+            kept_text = render_bahamut_rows(new_rows, server)
+        except ValueError as exc:
+            raise BahamutReaderError(
+                f"baseline_delta_render_invalid:{server}:{exc}"
+            ) from exc
+
+        # Text is the durable representation consumed by both the fresh and
+        # resume parser-primary paths. Prove that rendering preserved every
+        # logical row (including its expiry metadata and order) before the
+        # post can leave the collector boundary.
+        reparsed_rows = parse_bahamut_section(kept_text, server)
+        if reparsed_rows != new_rows:
+            raise BahamutReaderError(
+                "baseline_delta_roundtrip_mismatch:"
+                f"{server}:{len(reparsed_rows)}/{len(new_rows)}"
+            )
+
         new_post = dict(post)
         new_post["text"] = kept_text
+        new_post["content_sha256"] = _text_sha256(kept_text)
         new_post["_bahamut_parser_rows"] = len(new_rows)
         filtered.append(new_post)
     return filtered

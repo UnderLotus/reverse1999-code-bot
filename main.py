@@ -199,7 +199,8 @@ def _log_publishable_queue_breakdown(
     When ``get_unpublished_codes()`` returns empty, the operator should
     still see *why* there is nothing to publish. This function breaks the
     universe of ``extracted_codes`` rows into:
-      * ``expired``     — published=0 AND expiry_parsed < now
+      * ``expired``     — marked expired (published=-1), or an unmarked
+        published=0 row whose parsed expiry has passed
       * ``dedup_suppressed`` — same code exists on a higher-priority server
       * ``publishable``  — would have been returned by get_unpublished_codes()
       * ``total``        — every row in the table regardless of state
@@ -240,9 +241,12 @@ def _log_publishable_queue_breakdown(
         now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
         expired = sum(
             1 for r in rows
-            if r["published"] == 0
-            and r["expiry_parsed"]
-            and str(r["expiry_parsed"]) < now_iso
+            if r["published"] == -1
+            or (
+                r["published"] == 0
+                and r["expiry_parsed"]
+                and str(r["expiry_parsed"]) < now_iso
+            )
         )
         # t_2b0f061a: baseline_suppressed count — rows tagged
         # publish_state='baseline_suppressed' that are still published=0.
@@ -281,6 +285,46 @@ def _log_publishable_queue_breakdown(
         )
     except Exception as exc:  # noqa: BLE001 — observability must never break the cycle
         logger.warning("Queue breakdown logging failed: %s", exc)
+
+
+def _summarize_bahamut_checkpoint(update: dict) -> str:
+    """Return a bounded Bahamut checkpoint summary for production logs.
+
+    The complete checkpoint, including the cumulative baseline envelope, is
+    still persisted to SQLite. Logging every row duplicates that durable state
+    and grows without bound, so the log surface is restricted to operational
+    identity and counts.
+    """
+    semantic_sha = str(
+        update.get("last_seen_code_payload_sha256") or "unknown"
+    )[:12]
+    baseline = update.get("baseline_identity")
+    raw_rows = baseline.get("rows", []) if isinstance(baseline, dict) else []
+    rows = raw_rows if isinstance(raw_rows, list) else []
+    counts = {"TW": 0, "JP": 0, "GL": 0}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        server = str(row.get("server") or "").upper()
+        if server in counts:
+            counts[server] += 1
+
+    server_dates = update.get("server_update_dates")
+    date_parts = []
+    if isinstance(server_dates, dict):
+        for server in ("TW", "JP", "GL"):
+            value = str(server_dates.get(server) or "unknown")[:16]
+            date_parts.append(f"{server}:{value}")
+
+    dates_summary = ",".join(date_parts) if date_parts else "unknown"
+    fetched_at = str(update.get("fetched_at") or "unknown")[:40]
+    http_status = str(update.get("http_status") or "unknown")[:12]
+    return (
+        f"semantic_sha={semantic_sha} baseline_rows={len(rows)} "
+        f"(TW={counts['TW']} JP={counts['JP']} GL={counts['GL']}) "
+        f"server_dates={dates_summary} http_status={http_status} "
+        f"fetched_at={fetched_at}"
+    )
 
 
 def _build_publish_payloads(
@@ -1300,12 +1344,18 @@ class CodeBot:
             )
             # P1-A: accumulate LLM cycle stats from resume Layer 2 BEFORE
             # the Step 5 call resets the LLM filter's per-call state.
-            cycle_llm_attempted += getattr(
+            resume_attempted = getattr(
                 self.llm_filter, "last_batches_attempted", 0
             ) or 0
-            cycle_llm_succeeded += getattr(
+            resume_succeeded = getattr(
                 self.llm_filter, "last_batches_succeeded", 0
             ) or 0
+            cycle_llm_attempted += resume_attempted
+            cycle_llm_succeeded += resume_succeeded
+            metrics["llm_batches_succeeded"] = (
+                metrics.get("llm_batches_succeeded", 0)
+                + resume_succeeded
+            )
             if resume_failures:
                 # The resume path ran the LLM but at least one batch was
                 # lost. Surface this even if Step 5 (the in-cycle LLM
@@ -1313,18 +1363,17 @@ class CodeBot:
                 # no new posts and there is nothing else to extract.
                 # Without this, a network outage during a previous cycle
                 # could leave a resume failure permanently invisible.
-                attempted = getattr(
-                    self.llm_filter, "last_batches_attempted", 0
-                ) or 0
-                succeeded = getattr(
-                    self.llm_filter, "last_batches_succeeded", 0
-                ) or 0
                 error_msg = _format_llm_batch_failure_error(
-                    error_msg, resume_failures, attempted,
+                    error_msg, resume_failures, resume_attempted,
                     prefix="llm_extraction_failed(resume)",
                     logger=logger,
                     metrics=metrics,
                     source="Resume",
+                )
+            else:
+                metrics["llm_batches_attempted"] = (
+                    metrics.get("llm_batches_attempted", 0)
+                    + resume_attempted
                 )
 
             # ── Step 1: Load checkpoints for Twitter / Facebook (BEFORE collectors) ─
@@ -1609,7 +1658,7 @@ class CodeBot:
             #     parser_extractions list (wikiru / fandom / pt / fb)
             #   * llm_input_posts / llm_rows / llm_batches — LLM only
             bahamut_parser_ids: set[str] = set()
-            parser_rows = len(parser_extractions)
+            direct_parser_rows = len(parser_extractions)
             parser_post_ids = {
                 str(item.get("post_id", ""))
                 for item in parser_extractions
@@ -1647,21 +1696,47 @@ class CodeBot:
                 # counts separately so the next audit can verify the
                 # "no `951/57 candidate(s)` ambiguity" contract. A
                 # future metrics test asserts on these keys directly.
-                metrics["deterministic_parser_rows"] = parser_rows
-                metrics["deterministic_parser_posts"] = len(parser_post_ids)
+                bahamut_parser_rows = int(getattr(
+                    self.llm_filter, "last_bahamut_parser_rows", 0,
+                ) or 0)
+                llm_input_posts = int(getattr(
+                    self.llm_filter,
+                    "last_llm_input_posts",
+                    len(llm_candidates),
+                ) or 0)
+                llm_result_rows = int(getattr(
+                    self.llm_filter,
+                    "last_llm_result_rows",
+                    len(extracted),
+                ) or 0)
+                total_parser_rows = direct_parser_rows + bahamut_parser_rows
+                total_parser_posts = len(parser_post_ids | bahamut_parser_ids)
+
+                metrics["deterministic_parser_rows"] = total_parser_rows
+                metrics["deterministic_parser_posts"] = total_parser_posts
+                metrics["bahamut_deterministic_parser_rows"] = (
+                    bahamut_parser_rows
+                )
                 metrics["bahamut_deterministic_parser_posts"] = len(
                     bahamut_parser_ids
                 )
-                metrics["llm_input_posts"] = len(llm_candidates)
-                metrics["llm_rows"] = len(extracted)
+                metrics["llm_input_posts"] = llm_input_posts
+                metrics["llm_rows"] = llm_result_rows
                 logger.info(
                     "Step 5 extraction: deterministic parser_rows=%d "
-                    "(parser_posts=%d, bahamut_deterministic_posts=%d); "
-                    "LLM rows=%d for %d input posts (batches: %d/%d "
-                    "succeeded, %d failed)",
-                    parser_rows, len(parser_post_ids), len(bahamut_parser_ids),
-                    len(extracted), len(llm_candidates),
-                    succeeded, attempted, len(failed),
+                    "(direct_rows=%d, parser_posts=%d, "
+                    "bahamut_deterministic_posts=%d); LLM rows=%d "
+                    "for %d input posts (batches: %d/%d succeeded, "
+                    "%d failed)",
+                    total_parser_rows,
+                    direct_parser_rows,
+                    total_parser_posts,
+                    len(bahamut_parser_ids),
+                    llm_result_rows,
+                    llm_input_posts,
+                    succeeded,
+                    attempted,
+                    len(failed),
                 )
                 if failed:
                     error_msg = _format_llm_batch_failure_error(
@@ -1676,7 +1751,7 @@ class CodeBot:
                 # — the previous "0/0" framing hid the fact that the
                 # cycle was entirely parser-driven. The summary now
                 # explicitly distinguishes the deterministic counts.
-                metrics["deterministic_parser_rows"] = parser_rows
+                metrics["deterministic_parser_rows"] = direct_parser_rows
                 metrics["deterministic_parser_posts"] = len(parser_post_ids)
                 metrics["llm_input_posts"] = 0
                 metrics["llm_rows"] = 0
@@ -1685,7 +1760,7 @@ class CodeBot:
                     "(parser_posts=%d, bahamut_deterministic_posts=0); "
                     "no LLM candidates this cycle (all %d handled by "
                     "deterministic parser).",
-                    parser_rows, len(parser_post_ids), len(candidates),
+                    direct_parser_rows, len(parser_post_ids), len(candidates),
                 )
 
             # t_a212d9d6 Fix #1 + #2 + #4: flatten the cycle's
@@ -2832,7 +2907,10 @@ class CodeBot:
                     logger.info("Facebook checkpoint updated: %s", update)
                 elif source_name == SOURCE_NAME_BAHAMUT:
                     self._save_bahamut_checkpoint(update)
-                    logger.info("Bahamut checkpoint updated: %s", update)
+                    logger.info(
+                        "Bahamut checkpoint updated: %s",
+                        _summarize_bahamut_checkpoint(update),
+                    )
                 elif source_name == SOURCE_NAME_WIKIRU:
                     # t_80117418: Wikiru JP 的 checkpoint 推進。cursor_json
                     # 內含 last_seen_text_sha256 / last_seen_url /
@@ -2940,6 +3018,15 @@ class CodeBot:
         an interrupted first snapshot resumes as ``publish_state='new'``
         even though the equivalent fresh path is baseline-suppressed.
         """
+        recovery_failures: list[dict] = []
+        # Establish an empty current-call state even when resume has no LLM
+        # candidates. run_cycle reads these counters immediately afterward;
+        # leaving a prior scheduler cycle's values here would create a false
+        # failure streak.
+        self.llm_filter.last_extraction_failures = []
+        self.llm_filter.last_batches_attempted = 0
+        self.llm_filter.last_batches_succeeded = 0
+
         # Layer 1: raw_posts → coarse filter
         unprocessed = db.get_unprocessed_raw_posts(limit=200)
         if unprocessed:
@@ -3029,10 +3116,9 @@ class CodeBot:
             if llm_candidates:
                 extracted = self.llm_filter.extract_codes(llm_candidates)
             else:
-                # t_9a37bfee: parser 全部解掉、沒有 candidate 需要
-                # LLM（例如 resume 撿到的 coarse-passed 全是
-                # Wikiru / Fandom 且 parser 都有 row），LLM
-                # 不運作，metrics / log 仍記 0 batch。
+                # Parser-only resume must not inherit per-call LLM state from
+                # a previous scheduler cycle. No extract_codes() call occurred,
+                # so every local LLM counter and failure list below is zero.
                 extracted = []
             # t_9a37bfee: deterministic 結果先送進 DB，順序與
             # fresh Step 5 一致（parser_extractions + LLM
@@ -3047,42 +3133,102 @@ class CodeBot:
             # persisted AFTER the resume insert commits, otherwise the
             # next cycle's resume query will reselect the post and
             # re-parse it (the original production-run-120 regression).
-            resume_bahamut_parser_ids = set(
-                getattr(self.llm_filter, "last_parser_handled_ids", set()) or set()
+            resume_bahamut_parser_ids = (
+                set(
+                    getattr(
+                        self.llm_filter,
+                        "last_parser_handled_ids",
+                        set(),
+                    ) or set()
+                )
+                if llm_candidates else set()
             )
-            metrics["llm_batches"] = metrics.get("llm_batches", 0) + getattr(
-                self.llm_filter, "_batches_count", 0
+            resume_bahamut_parser_rows = (
+                int(getattr(
+                    self.llm_filter, "last_bahamut_parser_rows", 0,
+                ) or 0)
+                if llm_candidates else 0
+            )
+            resume_llm_input_posts = (
+                int(getattr(
+                    self.llm_filter,
+                    "last_llm_input_posts",
+                    len(llm_candidates),
+                ) or 0)
+                if llm_candidates else 0
+            )
+            resume_llm_result_rows = (
+                int(getattr(
+                    self.llm_filter,
+                    "last_llm_result_rows",
+                    len(extracted),
+                ) or 0)
+                if llm_candidates else 0
+            )
+            resume_direct_parser_rows = len(parser_extractions)
+            resume_direct_parser_post_ids = {
+                str(item.get("post_id", ""))
+                for item in parser_extractions
+                if item.get("post_id")
+            }
+            metrics["llm_batches"] = metrics.get("llm_batches", 0) + (
+                getattr(self.llm_filter, "_batches_count", 0)
+                if llm_candidates else 0
             )
             # t_f8b16b11 F2: same fail-closed signal as Step 5. The resume
             # path is the fallback when a previous cycle crashed mid-LLM
             # so failures here are exactly the ones we most need to
             # surface.
-            failed = getattr(self.llm_filter, "last_extraction_failures", []) or []
-            attempted = getattr(self.llm_filter, "last_batches_attempted", 0) or 0
-            succeeded = getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
-            metrics["llm_batches_failed"] = metrics.get("llm_batches_failed", 0) + len(failed)
-            metrics["llm_batches_attempted"] = metrics.get("llm_batches_attempted", 0) + attempted
-            metrics["llm_batches_succeeded"] = metrics.get("llm_batches_succeeded", 0) + succeeded
+            failed = (
+                getattr(self.llm_filter, "last_extraction_failures", []) or []
+                if llm_candidates else []
+            )
+            attempted = (
+                getattr(self.llm_filter, "last_batches_attempted", 0) or 0
+                if llm_candidates else 0
+            )
+            succeeded = (
+                getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
+                if llm_candidates else 0
+            )
+            recovery_failures = list(failed)
+            resume_total_parser_rows = (
+                resume_direct_parser_rows + resume_bahamut_parser_rows
+            )
+            resume_total_parser_posts = len(
+                resume_direct_parser_post_ids | resume_bahamut_parser_ids
+            )
+            metrics["resume_deterministic_parser_rows"] = (
+                resume_total_parser_rows
+            )
+            metrics["resume_bahamut_parser_rows"] = (
+                resume_bahamut_parser_rows
+            )
+            metrics["resume_llm_input_posts"] = resume_llm_input_posts
+            metrics["resume_llm_rows"] = resume_llm_result_rows
+
+            if llm_candidates:
+                logger.info(
+                    "Resume extraction: deterministic parser_rows=%d "
+                    "(direct_rows=%d, bahamut_rows=%d, parser_posts=%d); "
+                    "LLM rows=%d for %d input posts (batches: %d/%d "
+                    "succeeded, %d failed)",
+                    resume_total_parser_rows,
+                    resume_direct_parser_rows,
+                    resume_bahamut_parser_rows,
+                    resume_total_parser_posts,
+                    resume_llm_result_rows,
+                    resume_llm_input_posts,
+                    succeeded,
+                    attempted,
+                    len(failed),
+                )
             if failed:
                 logger.error(
                     "Resume: LLM batch failures: %d/%d batches lost",
                     len(failed), attempted,
                 )
-            elif llm_candidates:
-                logger.info(
-                    "Resume: LLM extracted results for %d/%d candidate(s) "
-                    "(batches: %d/%d succeeded, %d failed); "
-                    "parser-primary handled %d code(s) for %d "
-                    "Wikiru/Fandom post(s) without LLM involvement.",
-                    len(extracted), len(llm_candidates),
-                    succeeded, attempted, len(failed),
-                    sum(len(it.get("codes_found") or []) for it in parser_extractions),
-                    sum(
-                        1 for rp in needing_llm
-                        if (rp.get("platform") or "").lower() in ("wikiru_jp", "fandom_gl")
-                    ),
-                )
-            else:
+            elif not llm_candidates:
                 # No LLM candidates at all — every coarse-passed post
                 # in this resume batch was handled by deterministic
                 # parser (Wikiru / Fandom only). Surface this in the
@@ -3399,9 +3545,7 @@ class CodeBot:
         #
         # t_c2fe4465: also return resume_deferred_ids so Step 7 can exclude
         # codes that overflowed from resume this cycle (avoids second batch).
-        return list(
-            getattr(self.llm_filter, "last_extraction_failures", []) or []
-        ), resume_deferred_ids
+        return recovery_failures, resume_deferred_ids
 
     # ── Collector wrappers with error isolation ────────────────────────────────
 

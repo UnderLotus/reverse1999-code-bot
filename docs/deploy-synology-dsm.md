@@ -36,8 +36,19 @@ Create a project directory and a data directory in a DSM shared folder. Example 
 cd <project-root>
 git clone <your-repository-url> repo
 cd repo
-docker build -t r1999-code-bot .
+R1999_RELEASE_VERSION=v1.3.3
+R1999_GIT_COMMIT="$(git rev-parse HEAD)"
+R1999_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+docker build \
+  --build-arg R1999_RELEASE_VERSION="$R1999_RELEASE_VERSION" \
+  --build-arg R1999_GIT_COMMIT="$R1999_GIT_COMMIT" \
+  --build-arg R1999_BUILD_TIMESTAMP="$R1999_BUILD_TIMESTAMP" \
+  -t r1999-code-bot .
 ```
+
+Set `R1999_RELEASE_VERSION` to the release being deployed. These build
+arguments populate both the OCI image labels and the bounded
+`[startup-identity]` log line.
 
 If the DSM account cannot access the Docker socket, use the DSM-supported privilege flow for Docker commands or adjust the account's Container Manager permissions.
 
@@ -54,6 +65,10 @@ Start from the public placeholder file:
 ```bash
 cp <project-root>/repo/.env.example <project-root>/.env
 ```
+
+Build identity is intentionally absent from `.env.example`. Do not add the
+three `R1999_*` metadata names to this runtime env file: they would override
+the values baked into the image by the build command above.
 
 Required values for a live deployment:
 
@@ -125,7 +140,14 @@ Update source and rebuild:
 ```bash
 cd <project-root>/repo
 git pull
-docker build -t r1999-code-bot .
+R1999_RELEASE_VERSION=v1.3.3
+R1999_GIT_COMMIT="$(git rev-parse HEAD)"
+R1999_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+docker build \
+  --build-arg R1999_RELEASE_VERSION="$R1999_RELEASE_VERSION" \
+  --build-arg R1999_GIT_COMMIT="$R1999_GIT_COMMIT" \
+  --build-arg R1999_BUILD_TIMESTAMP="$R1999_BUILD_TIMESTAMP" \
+  -t r1999-code-bot .
 
 cd <project-root>
 docker compose up -d --force-recreate

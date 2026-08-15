@@ -99,7 +99,14 @@ PUBLISH_DRY_RUN=true python main.py
 ## Docker
 
 ```bash
-docker build -t r1999-code-bot .
+R1999_RELEASE_VERSION=v1.3.3
+R1999_GIT_COMMIT="$(git rev-parse HEAD)"
+R1999_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+docker build \
+  --build-arg R1999_RELEASE_VERSION="$R1999_RELEASE_VERSION" \
+  --build-arg R1999_GIT_COMMIT="$R1999_GIT_COMMIT" \
+  --build-arg R1999_BUILD_TIMESTAMP="$R1999_BUILD_TIMESTAMP" \
+  -t r1999-code-bot .
 mkdir -p ./data
 docker run --rm \
   --env-file .env \
