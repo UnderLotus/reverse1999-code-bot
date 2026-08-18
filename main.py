@@ -41,18 +41,20 @@ from collectors import pockettactics_parser
 # 權威來源優先（official > public wiki > attributable guide >
 # bahamut），tie-break 用 field quality。Fix the UP9VYKDG regression
 # where a Bahamut 7/13 row silently beat the official 2026/7/19 row.
-from collectors.reconcile_same_cycle import (
-    normalize_code,
-    normalize_server,
-    reconcile_same_cycle_observations,
+# t_a212d9d6: shared extraction persistence lives in the pipeline module.
+# Re-exported here so the existing test imports
+# (``from main import build_post_context_lookup``) stay valid.
+from pipeline.extraction_persistence import (
+    persist_extractions,
+    build_post_context_lookup,
+    _build_observation_rows,
 )
-from collectors.source_authority import (
-    OFFICIAL,
-    PUBLIC_WIKI,
-    ATTRIBUTABLE_GUIDE,
-    BAHAMUT,
-    authority_for_platform,
-)
+# Publication planning: fresh Step 7 and resume Layer 3 share one pure
+# planner (pipeline/publishing.py); main.py only executes the plan.
+from pipeline.publishing import build_publish_plan
+# Checkpoint serialization lives in the storage layer (move-first
+# refactor): CodeBot only decides WHEN to load/save, not HOW.
+from storage import checkpoints
 # t_80117418: 兩條補充來源的 deterministic parser — primary 抽取
 # 路徑。wikiru_jp / fandom_gl 平台先走 parser，0 row 才丟 LLM
 # fallback（Fandom 過期碼用 `include_expired=False` 在 extraction
@@ -64,11 +66,8 @@ from llm.fine_filter import LLMFineFilter
 from publisher.formatter import (
     _count_graphemes,
     _is_likely_redeem_code,
-    format_bluesky_post,
-    format_composite_post,
     format_cross_server_composite_post,
     health_check_formatter,
-    split_into_composite_batches,
 )
 from publisher.bluesky_bot import BlueskyPublisher
 from storage import db
@@ -327,151 +326,6 @@ def _summarize_bahamut_checkpoint(update: dict) -> str:
     )
 
 
-def _build_publish_payloads(
-    unpublished: list[dict],
-    min_batch_size: int = 2,
-) -> tuple[
-    list[tuple[list[int], str]],
-    list[tuple[int, str]],
-    list[dict],
-]:
-    """
-    Group unpublished codes into (composite_batches, singles, skipped) for
-    the publisher.
-
-    Per t_8d2585d2 Blocker 1: codes sharing a server are batched into a single
-    composite Bluesky post. Codes with no peer (or where the composite would
-    drop them) fall back to the rich per-code format_bluesky_post path.
-
-    Per t_fe78c8ec Blocker 1: every payload handed to the publisher MUST
-    contain the full code for every code_id it claims to publish. If
-    ``_format_single`` truncates a code to fit the 300-grapheme budget, the
-    code_id must NOT enter the ``single_payloads`` path — otherwise live
-    publish would mark it published while request_text lacks the redeemable
-    string. Such entries flow into ``skipped`` instead so they remain
-    unpublished and can be retried (or surfaced to the operator) on a later
-    cycle.
-
-    Args:
-        unpublished: Iterable of dicts from db.get_unpublished_codes() /
-            db.get_codes_needing_publish(). Each entry must have at least
-            'id', 'code', and 'server'.
-        min_batch_size: Minimum codes per server required to form a
-            composite batch. Single-code groups go to singles.
-
-    Returns:
-        (batch_payloads, single_payloads, skipped) tuple:
-          * batch_payloads — list of (code_ids, post_text) for publish_batch.
-            Invariant: every code_id's full code appears in post_text (the
-            format_composite_post kept_entries contract plus a defensive
-            cross-check).
-          * single_payloads — list of (code_id, post_text) for publish_new_codes.
-            Invariant: every code_id's full code appears in post_text.
-            Violating entries are routed to ``skipped`` instead.
-          * skipped — list of ``{"id", "code", "reason"}`` dicts for codes
-            that could not be safely published this cycle because the
-            formatter could not fit the full code. These rows stay
-            ``published=0`` in the DB; the next cycle (or an operator
-            inspection) decides what to do with them.
-
-    Notes:
-        * Server groups with mixed-case keys are normalized to UPPER before
-          batching.
-        * If format_composite_post returns None (formatter rejected the
-          payload), the codes flow through to singles as a safety net so
-          a single malformed entry does not silently swallow the cycle.
-        * If the composite formatter keeps N codes but the post text
-          somehow disagrees (defense-in-depth), the whole batch is
-          rejected and every entry in it flows through the single path
-          where the per-entry invariant re-validates the same way.
-    """
-    batch_payloads: list[tuple[list[int], str]] = []
-    single_payloads: list[tuple[int, str]] = []
-    skipped: list[dict] = []
-
-    def _add_single(entry: dict) -> None:
-        """Append (code_id, post_text) to single_payloads iff the full
-        code is in the post text. Otherwise record the entry in
-        ``skipped`` so it stays unpublished this cycle.
-        """
-        text = _format_single(entry)
-        code = entry.get("code", "") or ""
-        if code and code in text:
-            single_payloads.append((entry["id"], text))
-        else:
-            # Fail-closed: the formatter truncated the code (or returned
-            # an empty string). Publishing this code_id would mark it
-            # published while the post text does not carry the redeemable
-            # string — a silent loss. Leave it unpublished; surface the
-            # reason so the operator can decide.
-            skipped.append({
-                "id": entry.get("id"),
-                "code": code,
-                "reason": "code_truncated_to_fit_300_graphemes",
-            })
-
-    # Group by server (uppercased for safety)
-    by_server: dict[str, list[dict]] = {}
-    for entry in unpublished:
-        server_key = str(entry.get("server", "")).upper() or "UNKNOWN"
-        by_server.setdefault(server_key, []).append(entry)
-
-    for server_key, entries in by_server.items():
-        if not entries:
-            continue
-        batches, singles = split_into_composite_batches(
-            entries, server_key, min_batch_size=min_batch_size,
-        )
-        # Composite batches
-        for batch in batches:
-            text, kept_entries = format_composite_post(batch, server_key)
-            if text is None or not kept_entries:
-                # Formatter rejected the batch or no codes survived the
-                # 300-grapheme budget — fall back to per-code singles
-                # for the whole batch (each single re-validates the
-                # full-code-in-text invariant).
-                for e in batch:
-                    _add_single(e)
-                continue
-            # Defense-in-depth: verify the kept_codes contract — every
-            # kept code's full string must appear in text. If the
-            # formatter regresses and drops a code silently, fall back
-            # to the per-code singles path for the whole batch so no
-            # code is published without its string present in the post.
-            missing = [
-                e for e in kept_entries
-                if e.get("code") and e["code"] not in text
-            ]
-            if missing:
-                for e in batch:
-                    _add_single(e)
-                continue
-            kept_ids = [e["id"] for e in kept_entries]
-            dropped_entries = [e for e in batch if e["id"] not in kept_ids]
-            batch_payloads.append((kept_ids, text))
-            # Route any codes the formatter trimmed off to the single
-            # path so they still get published, just not in this batch.
-            for e in dropped_entries:
-                _add_single(e)
-        # Singles (size 1 groups, or codes rejected by the splitter)
-        for e in singles:
-            _add_single(e)
-
-    return batch_payloads, single_payloads, skipped
-
-
-def _format_single(entry: dict) -> str:
-    """Format a single code entry with full per-code metadata."""
-    return format_bluesky_post(
-        code=entry["code"],
-        server=entry.get("server", "UNKNOWN"),
-        reward_description=entry.get("reward_description"),
-        expiry_hint=entry.get("expiry_hint"),
-        source_url=entry.get("source_url") or entry.get("post_url"),
-        code_in_image=bool(entry.get("code_in_image")),
-    )
-
-
 # ── t_205d2a14 B1 — cold-start health check payload ─────────────────────
 #
 # Per t_205d2a14 Blocker 1, the cold-start health check post must:
@@ -497,8 +351,8 @@ def _format_cold_start_health_post(real_entry: dict) -> str:
     Per t_ceabcaf6 (code bot v1.0 Step 1-4 format rewrite):
     the cold-start health check post uses the SAME v1.0 compact skeleton
     as a normal Step 7 post — the only difference is the literal
-    ``[Health Check OK]`` prefix on the first line. There is no single-code
-    legacy fallback to ``format_bluesky_post`` for product posts.
+    ``[Health Check OK]`` prefix on the first line. There is no
+    single-code legacy fallback for product posts.
 
     t_7c3c24b1 B2 (cold-start health check 範例標示): the first three
     lines are a fixed disclaimer so a casual reader of the Bluesky
@@ -1054,120 +908,6 @@ def dispatch_parser_primary(post: dict) -> dict:
     return empty_outcome
 
 
-# ── t_a212d9d6 Fix #2 + #1: build trusted raw-post context lookup ─────────
-# Per the audit (item 2): ``parser_extractions`` and LLM extraction dicts
-# omit ``platform``; the existing ``authority_for_platform(item.get('platform',''))``
-# fallback then labelled everything as Bahamut, which silently demoted
-# official Facebook / Pocket Tactics rows in the reconciliation. The
-# fix: build a ``post_id → {platform, source_authority}`` lookup from
-# ``raw_posts`` (the trusted collector-asserted platform) ONCE per
-# Step 5 / resume Layer 2 call, and use it to derive the authority for
-# every observation in that cycle. Source authority is a *closed ladder*
-# on platform; we compute it from the trusted platform string so a
-# downstream caller can never read a Bahamut authority from an item that
-# actually came from a Facebook post.
-
-
-def build_post_context_lookup(
-    post_ids: list[str],
-    *,
-    fallback_raw_posts: list[dict] | None = None,
-) -> dict[str, dict]:
-    """Return ``{post_id: {"platform": ..., "source_authority": ...}}``.
-
-    Sources, in order:
-
-      1. ``fallback_raw_posts`` — a list of dicts that already contain
-         ``id`` + ``platform`` (e.g. the ``needing_llm`` / ``all_posts``
-         lists the pipeline already holds in memory). Avoids the DB
-         round-trip when the caller already has the data.
-      2. ``db.get_raw_posts_by_ids`` — a one-shot SQLite lookup of the
-         remaining post_ids not covered by the fallback list. Used when
-         the caller does not already carry the rows in memory (e.g. the
-         resume path).
-
-    The returned ``source_authority`` is the closed-ladder mapping
-    (:func:`collectors.source_authority.authority_for_platform`); an
-    unknown platform maps to ``"bahamut"`` so a missing row never silently
-    beats a known source.
-
-    The lookup is deterministic, read-only, and has no side effects —
-    it's safe to call from both fresh Step 5 and resume Layer 2 with no
-    behavioural divergence.
-    """
-    out: dict[str, dict] = {}
-    # 1. Fallback in-memory rows — usually the ``needing_llm`` /
-    #    ``all_posts`` lists already carry ``platform``.
-    if fallback_raw_posts:
-        for post in fallback_raw_posts:
-            pid = post.get("id", "")
-            if not pid:
-                continue
-            platform = post.get("platform", "") or ""
-            out[pid] = {
-                "platform": platform,
-                "source_authority": authority_for_platform(platform),
-            }
-    # 2. DB lookup for any post_id still missing.
-    missing = [pid for pid in post_ids if pid and pid not in out]
-    if missing:
-        rows = db.get_raw_posts_by_ids(missing)
-        for row in rows:
-            platform = row.get("platform", "") or ""
-            out[row["id"]] = {
-                "platform": platform,
-                "source_authority": authority_for_platform(platform),
-            }
-    return out
-
-
-def _build_observation_rows(
-    all_extracted: list[dict],
-    post_context: dict[str, dict],
-) -> list[dict]:
-    """Flatten every extraction item into ``(code, server, ...)`` rows.
-
-    t_a212d9d6 Fix #1: the per-item loop in Step 5 / resume Layer 2 used
-    to call ``reconcile_same_cycle_observations`` for EACH item in
-    isolation, so observations from distinct sources never coexisted in
-    the same bucket — a Bahamut item processed before a Facebook item
-    would silently win because the Bahamut bucket was the only bucket.
-    The fix is to flatten the cycle's observations first, then reconcile
-    ONCE globally.
-
-    t_a212d9d6 Fix #2: authority comes from the trusted ``post_context``
-    lookup (keyed by post_id, populated from ``raw_posts.platform``),
-    NOT from the untrusted extraction output's ``item.get("platform")``
-    field (which the parsers / LLM extractor don't fill in).
-
-    The output rows are ready to be passed directly to
-    :func:`collectors.reconcile_same_cycle.reconcile_same_cycle_observations`.
-    """
-    observations: list[dict] = []
-    for item in all_extracted:
-        if not item.get("has_code"):
-            continue
-        post_id = item.get("post_id", "")
-        ctx = post_context.get(post_id) or {}
-        source_authority = ctx.get("source_authority") or authority_for_platform("")
-        # Item's display fields (server / reward / expiry / source_url) stay
-        # verbatim so the reconciler's tiebreaker still compares field
-        # quality correctly. We only override the source_authority to the
-        # trusted raw-post value.
-        server = normalize_server(item.get("server", "") or "")
-        for code_str in item.get("codes_found", []):
-            observations.append({
-                "code": code_str,
-                "code_normalized": normalize_code(code_str),
-                "server": server,
-                "expiry_hint": item.get("expiry_hint") or "",
-                "reward_description": item.get("reward_description") or "",
-                "source_url": item.get("source_url") or "",
-                "source_authority": source_authority,
-                "post_id": post_id,
-            })
-    return observations
-
 
 class CodeBot:
     """Orchestrate the full code-bot pipeline."""
@@ -1288,14 +1028,14 @@ class CodeBot:
         # publish queue — not in this cycle, not in any future cycle.
         # This fixes the "5YRBRF9 / GACHAGAMING1999 mislabeled as New"
         # regression reported by Kal'tsit.
-        bahamut_checkpoint = self._load_bahamut_checkpoint()
-        # ``_load_bahamut_checkpoint`` returns the legacy raw-hash value via
+        bahamut_checkpoint = checkpoints.load_bahamut()
+        # ``checkpoints.load_bahamut`` returns the legacy raw-hash value via
         # the ``last_seen_text_sha256`` alias. Cold-start suppression only
         # applies when there is *no* checkpoint row at all (a fresh DB or
         # wiped pipeline_checkpoints), not when a legacy row survives.
         is_cold_start_bahamut: bool = (
             bahamut_checkpoint is None
-            or not self._has_bahamut_semantic_checkpoint()
+            or not checkpoints.has_bahamut_semantic_checkpoint()
         )
         # t_7c3c24b1 B2: Wikiru JP / Fandom GL 兩條 wiki / promo page
         # 來源同樣是 in-place edit 的長青頁面，與 Bahamut 共用同一份
@@ -1305,14 +1045,14 @@ class CodeBot:
         # reason 分別為 ``wikiru_cold_start_baseline`` /
         # ``fandom_cold_start_baseline``。傳給 resume Layer 2，讓
         # 上一輪 crashed-mid-extract 的 resume 也走同樣 suppression。
-        wikiru_checkpoint = self._load_wikiru_checkpoint()
-        fandom_checkpoint = self._load_fandom_checkpoint()
+        wikiru_checkpoint = checkpoints.load_wikiru()
+        fandom_checkpoint = checkpoints.load_fandom()
         # t_e99d6284: Pocket Tactics is an in-place-edit evergreen
         # page like Bahamut / Wikiru / Fandom — same cold-start
         # baseline-suppression mechanic applies. Load the checkpoint
         # BEFORE the resume path so the cold-start flag is sticky for
         # the whole cycle.
-        pockettactics_checkpoint = self._load_pockettactics_checkpoint()
+        pockettactics_checkpoint = checkpoints.load_pockettactics()
         is_cold_start_wikiru: bool = (wikiru_checkpoint is None)
         is_cold_start_fandom: bool = (fandom_checkpoint is None)
         is_cold_start_pockettactics: bool = (
@@ -1384,8 +1124,8 @@ class CodeBot:
             # 載入了（為了 cold-start flag 計算）— collector 透過
             # content sha256 比對決定要不要 emit post。Step 1 不再重複
             # 載入，直接用 run_cycle 開頭預載的值。
-            twitter_checkpoint = self._load_twitter_checkpoint()
-            facebook_checkpoint = self._load_facebook_checkpoint()
+            twitter_checkpoint = checkpoints.load_twitter()
+            facebook_checkpoint = checkpoints.load_facebook()
 
             # ── Step 2: Collect ──────────────────────────────────────────────
             twitter_posts, twitter_checkpoint_update = self._collect_twitter(twitter_checkpoint)
@@ -1763,42 +1503,11 @@ class CodeBot:
                     direct_parser_rows, len(parser_post_ids), len(candidates),
                 )
 
-            # t_a212d9d6 Fix #1 + #2 + #4: flatten the cycle's
-            # observations, reconcile once globally, then insert
-            # winners. The previous code called the reconciler inside
-            # the ``for item in all_extracted`` loop, so observations
-            # from distinct sources never coexisted in the same
-            # ``(code, server)`` bucket — a Bahamut item processed
-            # before a Facebook item would silently win because the
-            # Bahamut bucket was the only bucket. The fix is to
-            # flatten everything first, then reconcile once.
-            #
-            # Source authority is derived from the trusted
-            # ``raw_posts.platform`` column via
-            # ``build_post_context_lookup`` (Fix #2). The extraction
-            # items don't carry ``platform`` — both the deterministic
-            # parser ``to_extraction_results`` helpers and the LLM
-            # extractor skip it — so reading
-            # ``item.get("platform", "")`` previously returned ``""``
-            # and every row collapsed to ``"bahamut"`` authority.
-            #
-            # Provenance (Fix #4): when a winner loses to an existing
-            # canonical row (duplicate insert returns False), the
-            # helper records a provenance row keyed by ``(code_id,
-            # post_id)`` so the multi-source observation is durable.
-            post_ids = [
-                item.get("post_id", "") for item in all_extracted
-                if item.get("post_id")
-            ]
-            post_context = build_post_context_lookup(
-                post_ids,
-                fallback_raw_posts=list(all_posts),
-            )
-            observations = _build_observation_rows(all_extracted, post_context)
-            cycle_winners = (
-                reconcile_same_cycle_observations(observations)
-                if observations else []
-            )
+            # t_a212d9d6 Fix #1 + #2 + #4: shared extraction persistence.
+            # The sequence (trusted post context, observation flattening,
+            # global reconciliation, canonical insert, loser provenance,
+            # parser-handled markers) lives in
+            # ``pipeline.extraction_persistence.persist_extractions``.
             # Pre-compute cold-start suppression reason for each
             # post_id so the insert loop stays flat.
             cold_start_suppression: dict[str, str] = {}
@@ -1815,241 +1524,24 @@ class CodeBot:
                 for pid in pockettactics_post_ids:
                     cold_start_suppression[pid] = "pockettactics_cold_start_baseline"
 
-            for winner in cycle_winners:
-                code_str = winner.get("code", "")
-                if not code_str:
-                    continue
-                # Loser observations whose post_id is not the
-                # winner's post_id stay recorded as PROVENANCE only —
-                # the canonical row's expiry / reward / source_url
-                # are NEVER overwritten by a lower-authority source.
-                winner_post_id = winner.get("post_id", "")
-                winner_authority = (
-                    post_context.get(winner_post_id, {}).get(
-                        "source_authority"
-                    )
-                    or winner.get("source_authority")
-                    or authority_for_platform("")
-                )
-                item_reward = str(
-                    winner.get("reward_description") or ""
-                )
-                item_expiry_hint = str(winner.get("expiry_hint") or "")
-                item_source_url = str(winner.get("source_url") or "")
-                suppressed_reason = cold_start_suppression.get(winner_post_id)
-                # Build the canonical insert kwargs. The
-                # ``insert_extracted_code_with_provenance`` helper
-                # returns ``{"inserted": bool, "provenance_recorded":
-                # bool, "code_id": int}`` so the caller can distinguish
-                # a fresh canonical row from a provenance-only update.
-                result = db.insert_extracted_code_with_provenance(
-                    post_id=winner_post_id,
-                    code=code_str,
-                    server=winner.get("server", "UNKNOWN"),
-                    source_authority=winner_authority,
-                    reward_description=item_reward,
-                    expiry_hint=item_expiry_hint,
-                    code_in_image=False,
-                    confidence=None,
-                    source_url=item_source_url,
-                    publish_state=(
-                        "baseline_suppressed"
-                        if suppressed_reason is not None else None
-                    ),
-                    publish_suppressed_reason=suppressed_reason,
-                )
-                if result["inserted"]:
-                    metrics["codes_inserted"] += 1
-                    if suppressed_reason is not None:
-                        logger.info(
-                            "  New code (BASELINE SUPPRESSED, %s): %s [%s] — "
-                            "first snapshot, not eligible for publish",
-                            suppressed_reason, code_str,
-                            winner.get("server"),
-                        )
-                    else:
-                        logger.info(
-                            "  New code extracted: %s [%s] "
-                            "(authority=%s)",
-                            code_str, winner.get("server"),
-                            winner_authority,
-                        )
-                elif result["provenance_recorded"]:
-                    # Existing canonical row preserved; new observation
-                    # recorded as provenance — the canonical row keeps
-                    # its higher-authority expiry / reward / source_url.
-                    logger.info(
-                        "  Code %s [%s] already canonicalised; "
-                        "observation recorded as provenance "
-                        "(authority=%s, source_post=%s)",
-                        code_str, winner.get("server"),
-                        winner_authority, winner_post_id,
-                    )
-                else:
-                    logger.debug(
-                        "  Duplicate code skipped: %s [%s]",
-                        code_str, winner.get("server"),
-                    )
+            persist_result = persist_extractions(
+                all_extracted,
+                fallback_raw_posts=list(all_posts),
+                cold_start_suppression=cold_start_suppression,
+                bahamut_parser_ids=bahamut_parser_ids,
+                parser_marker_intents=parser_marker_intents,
+                resume=False,
+            )
 
-            # Build the set of WINNER OBSERVATION identities to skip.
-            # Each canonical winner is uniquely identified by
-            # ``(code, server, post_id)`` — the (code, server) pair
-            # identifies the canonical row, and the post_id identifies
-            # WHICH observation became that canonical row.
-            #
-            # Round-3 fix: the skip key MUST include the post_id. A
-            # single post can win one code and lose another (e.g. a
-            # Bahamut post observing ``ONLYBH`` and ``SHARED`` while a
-            # Facebook post only observes ``SHARED``). Globally
-            # skipping the Bahamut post_id because it won ``ONLYBH``
-            # would erase the Bahamut provenance for ``SHARED``,
-            # defeating the multi-source evidence guarantee.
-            winner_obs_identities = {
-                (
-                    normalize_code(w.get("code") or ""),
-                    normalize_server(w.get("server") or ""),
-                    w.get("post_id", "") or "",
+            metrics["codes_inserted"] += persist_result.inserted
+            if persist_result.bahamut_markers_written:
+                metrics["bahamut_parser_markers_written"] = (
+                    persist_result.bahamut_markers_written
                 )
-                for w in cycle_winners
-            }
-            for obs in observations:
-                obs_post_id = obs.get("post_id", "")
-                if not obs_post_id:
-                    continue
-                code_n = normalize_code(obs.get("code") or "")
-                server_n = normalize_server(obs.get("server") or "")
-                if not code_n or not server_n:
-                    continue
-                # Round-3 fix: skip only when THIS observation IS the
-                # canonical winner for its identity. Other losers for
-                # the same identity (or losers from this post_id for a
-                # different code) must still be recorded.
-                if (code_n, server_n, obs_post_id) in winner_obs_identities:
-                    # The canonical row already represents this exact
-                    # observation — skip the duplicate write.
-                    continue
-                # The canonical row already exists from the winner
-                # insert path above (winner IS the first observation
-                # for that bucket in this cycle, or a prior cycle).
-                # The loser just adds a provenance row.
-                code_id = db.get_code_id_by_canonical_identity(
-                    code_n, server_n,
-                )
-                if code_id is None:
-                    # No canonical row exists — this can only happen
-                    # if the winner insert silently failed. Skip
-                    # rather than try to insert a fresh row, since
-                    # the loser's lower-authority fields would
-                    # otherwise overwrite a future winner.
-                    continue
-                obs_authority = (
-                    obs.get("source_authority")
-                    or post_context.get(obs_post_id, {}).get(
-                        "source_authority"
-                    )
-                    or authority_for_platform("")
-                )
-                recorded = db.record_code_provenance(
-                    code_id,
-                    source_authority=obs_authority,
-                    post_id=obs_post_id,
-                    post_url=obs.get("source_url") or "",
-                )
-                if recorded:
-                    logger.info(
-                        "  Code %s [%s] loser observation recorded "
-                        "as provenance (authority=%s, source_post=%s)",
-                        code_n, server_n,
-                        obs_authority, obs_post_id,
-                    )
-
-            # t_7ba66bcd: Persist the Bahamut parser-handled completion
-            # markers AFTER the insert + provenance loop has committed
-            # every canonical row. The previous code path persisted the
-            # markers inside ``LLMFineFilter.extract_codes()`` via a
-            # local ``parser_handled_ids`` set that was never written to
-            # the DB — production run-120 to run-123 each reselected the
-            # same 57 split-section posts and re-extracted the same 951
-            # rows every cycle. Doing it here, after the insert commits,
-            # is the right contract:
-            #
-            #   * A crash before the insert finishes → no marker is
-            #     written; the next cycle reselects the post and re-runs
-            #     the deterministic parser (regression-safe).
-            #   * A crash after the insert finishes but before the marker
-            #     is written → the extracted_codes / provenance rows
-            #     already exist; the next cycle reselects the post, the
-            #     parser emits the same rows, ``extracted_codes``'s
-            #     UNIQUE(code, server) index dedups them, and the only
-            #     visible cost is a wasted parser pass (no data loss,
-            #     no duplicate publishes).
-            #   * A clean insert + marker write → the next cycle's
-            #     resume query skips the post, exactly the contract
-            #     ``get_coarse_passed_unprocessed`` was designed for.
-            #
-            # The marker is written per-post so a partial insert (some
-            # posts committed, some failed) still records markers only
-            # for the posts whose rows actually landed. We use a
-            # per-post try/except so a single DB hiccup doesn't abort
-            # the whole batch; the cycle log surfaces any failure.
-            marked = 0
-            for post_id in bahamut_parser_ids:
-                try:
-                    db.mark_parser_handled(post_id, "bahamut")
-                    marked += 1
-                except Exception as exc:  # noqa: BLE001 — observability, never fatal
-                    logger.warning(
-                        "t_7ba66bcd: mark_parser_handled failed for "
-                        "Bahamut post_id=%s: %s; the next cycle will "
-                        "re-run the deterministic parser (regression-safe, "
-                        "no data loss)",
-                        post_id, exc,
-                    )
-            if marked:
-                metrics["bahamut_parser_markers_written"] = marked
-                logger.info(
-                    "t_7ba66bcd: persisted parser-handled marker for "
-                    "%d Bahamut post(s) AFTER insert; next cycle's resume "
-                    "query will skip them",
-                    marked,
-                )
-
-            # t_cdaf93c5 B1: persist Wikiru / Fandom / Pocket Tactics /
-            # Facebook parser-handled markers in the same AFTER-insert
-            # block as the Bahamut markers above. The dispatch loop
-            # collected ``(post_id, parser_label)`` intents without
-            # committing any marker — only now, after every canonical
-            # winner insert + provenance write for the cycle has
-            # committed, do we record the marker rows. A fault in any
-            # prior persistence step leaves the marker count at 0 for
-            # that post, so the next cycle reselects the post and the
-            # parser / UNIQUE(code, server) index guard the dedup.
-            parser_markers_written = 0
-            for post_id, parser_label in parser_marker_intents:
-                if not post_id:
-                    continue
-                try:
-                    db.mark_parser_handled(post_id, parser_label)
-                    parser_markers_written += 1
-                except Exception as exc:  # noqa: BLE001 — observability, never fatal
-                    logger.warning(
-                        "t_cdaf93c5 B1: mark_parser_handled failed for "
-                        "%s post_id=%s: %s; the next cycle will re-run "
-                        "the deterministic parser (regression-safe, "
-                        "no data loss)",
-                        parser_label, post_id, exc,
-                    )
-            if parser_markers_written:
+            if persist_result.parser_markers_written:
                 metrics["parser_markers_written"] = (
                     metrics.get("parser_markers_written", 0)
-                    + parser_markers_written
-                )
-                logger.info(
-                    "t_cdaf93c5 B1: persisted parser-handled marker for "
-                    "%d Wikiru/Fandom/PocketTactics/Facebook post(s) "
-                    "AFTER insert + provenance; next cycle's resume "
-                    "query will skip them",
-                    parser_markers_written,
+                    + persist_result.parser_markers_written
                 )
 
             # ── Step 6: Expire old codes ──────────────────────────────────────
@@ -2106,136 +1598,65 @@ class CodeBot:
                 # itself doesn't skip anything in this path.
                 metrics["published_skipped"] = len(resume_deferred_ids)
             elif unpublished:
-                # Try cross-server composite first — one post total.
-                cross_text, cross_kept, cross_per_server = format_cross_server_composite_post(
-                    unpublished,
-                    hashtag_set_index=0,
-                )
-                # t_84651e28 Blocker 2: initialize both paths' deferred counters
-                cross_omitted: list[dict] = []
-                skipped: list[dict] = []
-                batch_payloads: list[tuple[list[int], str]] = []
-                single_payloads: list[tuple[int, str]] = []
-                if cross_text is not None and cross_kept:
-                    # One post for the whole cycle. Build the batch_payload
-                    # as a single-entry list so publish_batch handles it.
-                    all_kept_ids = [e["id"] for e in cross_kept]
-                    batch_payloads = [(all_kept_ids, cross_text)]
-                    # t_84651e28: compute omitted entries that were dropped by
-                    # the formatter due to 300-grapheme limit. These stay
-                    # unpublished and are observable via metrics/log.
-                    cross_omitted = [e for e in unpublished if e["id"] not in all_kept_ids]
-                    omitted_by_server: dict[str, int] = {}
-                    for e in cross_omitted:
-                        srv = e.get("server", "UNKNOWN")
-                        omitted_by_server[srv] = omitted_by_server.get(srv, 0) + 1
-                    logger.info(
-                        "Published cross-server composite covering %d codes (servers: %s)",
-                        len(cross_kept), list(cross_per_server.keys()),
-                    )
-                    if cross_omitted:
-                        logger.warning(
-                            "Publish: %d code(s) omitted due to 300-grapheme limit "
-                            "(per-server breakdown: %s); left unpublished this cycle",
-                            len(cross_omitted), omitted_by_server,
-                        )
-                else:
-                    # Cross-server didn't fit at all. Per t_ceabcaf6 the
-                    # Step 7 fallback MUST NOT route single codes through
-                    # ``format_bluesky_post`` (legacy single-code product
-                    # format). Instead, try the compact path per-server:
-                    # group the unpublished list by server and run the
-                    # SAME compact formatter on each group. Single-code
-                    # groups therefore still emit the v1.0 compact
-                    # skeleton (not the legacy format_bluesky_post output).
-                    # If even a per-server compact cannot fit (e.g. a
-                    # single 250-char code that exceeds the budget by
-                    # itself), the codes are left unpublished this cycle
-                    # — same fail-closed semantics as the cross-server
-                    # path. The historical ``_build_publish_payloads``
-                    # helper remains defined for callers outside Step 7
-                    # (and for the ``TestBuildPublishPayloads*`` tests
-                    # that drive it directly), but Step 7's main path no
-                    # longer calls it.
-                    by_server_local: dict[str, list[dict]] = {}
-                    for e in unpublished:
-                        srv = str(e.get("server", "")).upper() or "UNKNOWN"
-                        by_server_local.setdefault(srv, []).append(e)
-                    for srv_key, server_entries in by_server_local.items():
-                        srv_text, srv_kept, _ps = format_cross_server_composite_post(
-                            server_entries,
-                        )
-                        if srv_text is None or not srv_kept:
-                            for e in server_entries:
-                                skipped.append({
-                                    "id": e.get("id"),
-                                    "code": e.get("code"),
-                                    "server": srv_key,
-                                    "reason": "compact_formatter_rejected_in_fallback",
-                                })
-                            continue
-                        srv_ids = [e["id"] for e in srv_kept]
-                        # t_48e7cfc0 W2: when the per-server compact formatter
-                        # trims some entries to fit the 300-grapheme budget,
-                        # those entries are NOT in srv_kept. The previous code
-                        # silently dropped them, which broke observability on
-                        # the fallback path. Surface them as structured
-                        # skipped entries (with the same fail-closed semantics
-                        # as the cross-server omitted path), so metrics/log
-                        # accurately count and explain the deferral.
-                        srv_kept_id_set = set(srv_ids)
-                        fallback_omitted = [
-                            e for e in server_entries
-                            if e["id"] not in srv_kept_id_set
-                        ]
-                        for e in fallback_omitted:
-                            skipped.append({
-                                "id": e.get("id"),
-                                "code": e.get("code"),
-                                "server": srv_key,
-                                "reason": "compact_fallback_omitted_due_to_300_graphemes",
-                            })
-                        batch_payloads.append((srv_ids, srv_text))
-                    if skipped:
-                        # Aggregate reasons for the operator warning. The
-                        # compact-fallback path may now include both
-                        # "compact_formatter_rejected_in_fallback" (formatter
-                        # returned None) and
+                # Shared pure planner: cross-server composite first, then
+                # per-server compact fallback. Omitted entries are always
+                # structured (plan.skipped with stable reasons).
+                plan = build_publish_plan(unpublished)
+                if plan.skipped:
+                    if plan.used_fallback:
+                        # The compact-fallback path may include both
+                        # "compact_formatter_rejected_in_fallback"
+                        # (formatter returned None) and
                         # "compact_fallback_omitted_due_to_300_graphemes"
-                        # (formatter returned a partial set) — surface both
-                        # in the breakdown so on-call engineers can tell
-                        # which mechanism dropped the codes.
+                        # (formatter returned a partial set) — surface
+                        # both in the breakdown so on-call engineers can
+                        # tell which mechanism dropped the codes.
                         reason_breakdown: dict[str, int] = {}
-                        for entry in skipped:
+                        for entry in plan.skipped:
                             r = entry.get("reason", "unknown")
                             reason_breakdown[r] = reason_breakdown.get(r, 0) + 1
                         logger.warning(
                             "Publish: %d code(s) omitted in compact-fallback "
                             "(reason breakdown: %s); left unpublished this cycle",
-                            len(skipped),
+                            len(plan.skipped),
                             reason_breakdown,
                         )
+                    else:
+                        omitted_by_server: dict[str, int] = {}
+                        for e in plan.skipped:
+                            srv = e.get("server", "UNKNOWN")
+                            omitted_by_server[srv] = omitted_by_server.get(srv, 0) + 1
+                        logger.warning(
+                            "Publish: %d code(s) omitted due to 300-grapheme limit "
+                            "(per-server breakdown: %s); left unpublished this cycle",
+                            len(plan.skipped), omitted_by_server,
+                        )
+                if not plan.used_fallback:
+                    logger.info(
+                        "Published cross-server composite covering %d codes (servers: %s)",
+                        len(plan.batches[0][0]),
+                        list(plan.kept_servers),
+                    )
                 published_batches = 0
-                if batch_payloads:
-                    published_batches = self.publisher.publish_batch(batch_payloads)
+                if plan.batches:
+                    published_batches = self.publisher.publish_batch(plan.batches)
                     logger.info(
                         "Published %d composite batch(es) covering %d codes",
                         published_batches,
-                        sum(len(ids) for ids, _ in batch_payloads),
+                        sum(len(ids) for ids, _ in plan.batches),
                     )
                 published_singles = 0
-                if single_payloads:
-                    published_singles = self.publisher.publish_new_codes(single_payloads)
+                if plan.singles:
+                    published_singles = self.publisher.publish_new_codes(plan.singles)
                     logger.info(
                         "Published %d/%d single-code posts",
-                        published_singles, len(single_payloads),
+                        published_singles, len(plan.singles),
                     )
                 published_count = published_batches + published_singles
                 metrics["published_count"] = published_count
                 metrics["published_batches"] = published_batches
                 metrics["published_singles"] = published_singles
-                # t_84651e28: published_skipped = omitted (cross-server) or formatter-skipped (per-server)
-                metrics["published_skipped"] = len(cross_omitted) or len(skipped)
+                metrics["published_skipped"] = len(plan.skipped)
             else:
                 # t_f8b16b11 F1: "No unpublished codes" alone is too quiet
                 # for the operator when the LLM just inserted codes that
@@ -2360,444 +1781,6 @@ class CodeBot:
             # source of truth for "did anything go wrong this cycle".
             return error_msg is None
 
-    # ── Checkpoint helpers ─────────────────────────────────────────────────────
-
-    def _load_twitter_checkpoint(self) -> dict | None:
-        """Load Twitter/Nitter checkpoints keyed by server (GL/JP)."""
-        result = {}
-        for server in ("GL", "JP"):
-            cp = db.get_checkpoint("nitter", f"@Reverse1999_{server}", server)
-            if cp:
-                result[server] = {
-                    "last_seen_tweet_id": cp.get("cursor_value") or cp.get("last_seen_post_id") or "",
-                    "last_seen_created_at": cp.get("last_seen_created_at") or "",
-                    "last_seen_text_snippet": cp.get("last_seen_text_snippet") or "",
-                }
-        return result if result else None
-
-    def _load_facebook_checkpoint(self) -> dict | None:
-        """Load Facebook checkpoint from SQLite. Returns dict or None."""
-        cp = db.get_checkpoint("facebook", config.FACEBOOK_ACCOUNT_LABEL, "TW")
-        if not cp:
-            return None
-        return {
-            "last_seen_guid": cp.get("cursor_value") or "",
-            "last_seen_created_at": cp.get("last_seen_created_at") or "",
-            "last_seen_text_snippet": cp.get("last_seen_text_snippet") or "",
-            "last_seen_url": cp.get("last_seen_url") or None,
-        }
-
-    def _load_bahamut_checkpoint(self) -> dict | None:
-        """Load Bahamut checkpoint from SQLite. Returns dict keyed by server or None.
-
-        Round-3 fix: distinguish a present-but-invalid ``cursor_json`` from
-        an absent one. Truncated JSON, non-dict top-level, and other
-        malformed shapes are NOT silently reinterpreted as a legacy
-        checkpoint (that path let a corrupted row erase the strict-decoded
-        baseline identity, then the next cycle re-emitted the snapshot
-        as ``new``). When ``cursor_json`` is present-but-invalid we
-        surface a corruption marker on the returned dict and leave the
-        stored bytes unchanged; ``_collect_bahamut`` flips
-        ``_bahamut_ok`` to False so the cycle fails closed without
-        advancing the checkpoint or growing the downstream tables.
-
-        The legacy ``cursor_value`` alias still maps to
-        ``last_seen_text_sha256`` for genuinely-old checkpoints whose
-        ``cursor_json`` is empty (the one-time validated semantic
-        migration path).
-        """
-        cp = db.get_checkpoint("bahamut", "TW", "TW")
-        if not cp:
-            return None
-        cursor_json = cp.get("cursor_json")
-        import json
-
-        # Round-3: present-but-invalid cursor_json is a source failure.
-        # A truly-absent cursor_json (``None`` / ``""``) is the legacy
-        # fresh-DB migration branch and stays untouched.
-        if cursor_json:
-            try:
-                decoded = json.loads(cursor_json)
-            except (TypeError, ValueError) as exc:
-                return {
-                    "_bahamut_cursor_corrupted": True,
-                    "_bahamut_cursor_reason": (
-                        "cursor_json_truncated_or_invalid_json"
-                    ),
-                    "_bahamut_cursor_error": str(exc),
-                }
-            if not isinstance(decoded, dict):
-                return {
-                    "_bahamut_cursor_corrupted": True,
-                    "_bahamut_cursor_reason": (
-                        "cursor_json_top_level_not_dict:"
-                        f"{type(decoded).__name__}"
-                    ),
-                }
-            cursor: dict = decoded
-        else:
-            cursor = {}
-        # Preserve legacy rows without rewriting them. Older checkpoints may
-        # hold only cursor_value/raw hash and no JSON semantic field; exposing
-        # that value as last_seen_text_sha256 lets the collector perform the
-        # one-time validated semantic-baseline migration.
-        if not cursor.get("last_seen_text_sha256") and cp.get("cursor_value"):
-            cursor["last_seen_text_sha256"] = cp["cursor_value"]
-        for source_key, target_key in (
-            ("last_seen_created_at", "last_seen_created_at"),
-            ("last_seen_text_snippet", "last_seen_text_snippet"),
-        ):
-            if not cursor.get(target_key) and cp.get(source_key):
-                cursor[target_key] = cp[source_key]
-        return cursor or None
-
-    def _has_bahamut_semantic_checkpoint(self) -> bool:
-        """Return True iff a Bahamut checkpoint row exists that already
-        carries a semantic (provider-independent) hash.
-
-        ``_load_bahamut_checkpoint`` is permissive: it surfaces the legacy
-        raw-hash value via the ``last_seen_text_sha256`` alias so the
-        collector can perform the one-time semantic migration. That alias
-        would otherwise confuse cold-start suppression, which must only
-        fire on truly fresh DBs. A checkpoint row whose ``cursor_json``
-        already carries ``last_seen_code_payload_sha256`` is the
-        post-migration shape; a row whose ``cursor_value`` is set but
-        whose JSON envelope is empty is the legacy shape we must
-        migrate through the formal collector path.
-        """
-        cp = db.get_checkpoint("bahamut", "TW", "TW")
-        if not cp:
-            return False
-        cursor_json = cp.get("cursor_json")
-        if not cursor_json:
-            return False
-        import json
-        try:
-            decoded = json.loads(cursor_json)
-        except (TypeError, ValueError):
-            return False
-        return bool(
-            isinstance(decoded, dict)
-            and decoded.get("last_seen_code_payload_sha256")
-        )
-
-    def _save_twitter_checkpoint(self, update: dict):
-        """Save Twitter/Nitter checkpoint updates for each server."""
-        for server, data in update.items():
-            account = f"@Reverse1999_{server}"
-            db.upsert_checkpoint(
-                source="nitter",
-                account=account,
-                server=server,
-                cursor_type="tweet_id",
-                cursor_value=data.get("last_seen_tweet_id", ""),
-                last_seen_post_id=data.get("last_seen_tweet_id"),
-                last_seen_created_at=data.get("last_seen_created_at"),
-                last_seen_text_snippet=data.get("last_seen_text_snippet"),
-            )
-
-    def _save_bahamut_checkpoint(self, update: dict):
-        """Save Bahamut first-floor content-hash checkpoint."""
-        import json
-        cursor_json = json.dumps(update, ensure_ascii=False)
-        cursor_value = update.get("last_seen_code_payload_sha256") or update.get("last_seen_text_sha256", "")
-        db.upsert_checkpoint(
-            source="bahamut",
-            account="TW",
-            server="TW",
-            cursor_type="content_hash",
-            cursor_value=cursor_value,
-            cursor_json=cursor_json,
-            last_seen_created_at=update.get("last_seen_created_at"),
-            last_seen_text_snippet=update.get("last_seen_text_snippet"),
-        )
-
-    def _save_facebook_checkpoint(self, update: dict):
-        """Save Facebook guid-based checkpoint."""
-        db.upsert_checkpoint(
-            source="facebook",
-            account=config.FACEBOOK_ACCOUNT_LABEL,
-            server="TW",
-            cursor_type="guid",
-            cursor_value=update.get("last_seen_guid", ""),
-            last_seen_created_at=update.get("last_seen_created_at", ""),
-            last_seen_text_snippet=update.get("last_seen_text_snippet", ""),
-        )
-
-    # ── t_80117418: Wikiru / Fandom checkpoint helpers (兩條「補充來源」) ────────
-    # Wikiru JP 與 Fandom GL 兩條 wiki / promo page 來源為主流程的補
-    # 充資料源，cursor 採 content-hash 形式（與 Bahamut 同形），但
-    # server 分別為 JP / GL（與 Nitter 對應 server 一致）。Checkpoint
-    # 推進判定邏輯與 Nitter / Facebook / Bahamut 同形：來源 OK 且
-    # update non-None → save。
-
-    def _load_wikiru_checkpoint(self) -> dict | None:
-        """Load Wikiru JP content-hash checkpoint from SQLite.
-
-        Returns dict with ``last_seen_code_payload_sha256`` (the new
-        Phase 2 / t_2885a60d emit gate — canonical parser-row-set
-        hash), ``last_seen_text_sha256`` (raw-HTML parent sha, kept
-        as a raw-observability / migration alias), plus
-        ``last_seen_url`` / ``last_seen_text_snippet`` (matching
-        ``WikiruCollector.fetch_recent_posts``'s update contract),
-        or ``None`` if the row does not exist.
-
-        t_2885a60d — the emit gate now prefers
-        ``last_seen_code_payload_sha256`` (canonical parser row set)
-        over ``last_seen_text_sha256`` (raw HTML) so non-code-area
-        noise does not trigger re-emission. The legacy key is still
-        loaded into the dict because the collector uses it as a
-        one-time migration path: on the first read, a checkpoint
-        that ONLY has the legacy key is matched against the raw
-        parent sha and suppressed.
-        """
-        cp = db.get_checkpoint("wikiru", "Wikiru_JP", "JP")
-        if not cp:
-            return None
-        cursor_json_str = cp.get("cursor_json") or ""
-        # cursor_json may be the JSON dump of the previous cycle's
-        # ``checkpoint_update`` dict, OR a plain URL string (older
-        # code paths stored the bare URL there). Decode JSON when
-        # it parses cleanly; otherwise fall through to the legacy
-        # URL-only path.
-        decoded: dict = {}
-        if cursor_json_str:
-            try:
-                import json as _json
-                parsed = _json.loads(cursor_json_str)
-                if isinstance(parsed, dict):
-                    decoded = parsed
-            except (ValueError, TypeError):
-                decoded = {}
-        # Emit gate first; fall back to cursor_value (which the
-        # legacy save path also wrote with the raw parent sha) and
-        # then to the decoded cursor_json's last_seen_text_sha256.
-        code_payload_sha = (
-            decoded.get("last_seen_code_payload_sha256")
-            or ""
-        )
-        text_sha = (
-            decoded.get("last_seen_text_sha256")
-            or cp.get("cursor_value")
-            or ""
-        )
-        url = (
-            decoded.get("last_seen_url")
-            or (cursor_json_str if not decoded else "")
-            or ""
-        )
-        snippet = (
-            decoded.get("last_seen_text_snippet")
-            or cp.get("last_seen_text_snippet")
-            or ""
-        )
-        out: dict = {
-            "last_seen_code_payload_sha256": code_payload_sha,
-            "last_seen_text_sha256": text_sha,
-            "last_seen_url": url,
-            "last_seen_text_snippet": snippet,
-        }
-        # Strip empty keys so the collector's ``checkpoint.get(...)``
-        # returns ``None`` on a legacy checkpoint that did not have
-        # the new field — that's how it knows to fall back to the
-        # legacy ``last_seen_text_sha256`` match.
-        return {k: v for k, v in out.items() if v}
-
-    def _save_wikiru_checkpoint(self, update: dict | None):
-        """Save Wikiru JP content-hash checkpoint.
-
-        Stores the full ``last_seen_*`` payload in ``cursor_json`` so
-        the next cycle's collector can compare content hashes via
-        ``WikiruCollector.fetch_recent_posts(checkpoint)``.
-
-        t_2885a60d — ``cursor_value`` (the indexed column the
-        decision / observability layer compares) now holds the
-        **canonical parser-row-set sha** (``last_seen_code_payload_sha256``)
-        instead of the raw-HTML parent sha. The raw-HTML parent sha
-        still ships in ``cursor_json`` as ``last_seen_text_sha256``
-        so a legacy read path that expects it finds it. The full
-        ``update`` dict is JSON-dumped into ``cursor_json`` so the
-        load helper can rebuild every field without ambiguity.
-
-        ``update`` is typed as ``dict | None`` to match the broader
-        ``_save_*_checkpoint`` contract (callers in
-        ``_update_checkpoints`` always pre-check ``should_save=True``,
-        so the None branch is just a defensive no-op).
-        """
-        if not update:
-            return
-        import json
-        # Phase 2 / t_2885a60d: cursor_value is now the canonical
-        # code-payload sha — the SAME key the collector uses for
-        # emit gating. The raw parent sha stays in cursor_json as a
-        # raw-observability / migration alias.
-        cursor_value = update.get("last_seen_code_payload_sha256", "")
-        if not cursor_value:
-            # Defensive: a caller that somehow hands us an update
-            # without the new key falls back to the legacy raw-sha
-            # so we don't accidentally write an empty cursor_value.
-            cursor_value = update.get("last_seen_text_sha256", "")
-        cursor_json = json.dumps(update, ensure_ascii=False)
-        db.upsert_checkpoint(
-            source="wikiru",
-            account="Wikiru_JP",
-            server="JP",
-            cursor_type="content_hash",
-            cursor_value=cursor_value,
-            cursor_json=cursor_json,
-            last_seen_created_at=update.get("last_seen_created_at"),
-            last_seen_text_snippet=update.get("last_seen_text_snippet"),
-        )
-    def _load_fandom_checkpoint(self) -> dict | None:
-        """Load Fandom GL content-hash checkpoint from SQLite.
-
-        t_2885a60d — symmetric to ``_load_wikiru_checkpoint``:
-        returns the canonical payload sha (the new emit gate),
-        the raw parent sha (kept as observability / migration
-        alias), plus ``last_seen_url`` / ``last_seen_text_snippet``
-        matching ``FandomCollector.fetch_recent_posts``'s update
-        contract, or ``None`` if the row does not exist.
-        """
-        cp = db.get_checkpoint("fandom", "Fandom_GL", "GL")
-        if not cp:
-            return None
-        cursor_json_str = cp.get("cursor_json") or ""
-        decoded: dict = {}
-        if cursor_json_str:
-            try:
-                import json as _json
-                parsed = _json.loads(cursor_json_str)
-                if isinstance(parsed, dict):
-                    decoded = parsed
-            except (ValueError, TypeError):
-                decoded = {}
-        code_payload_sha = (
-            decoded.get("last_seen_code_payload_sha256")
-            or ""
-        )
-        text_sha = (
-            decoded.get("last_seen_text_sha256")
-            or cp.get("cursor_value")
-            or ""
-        )
-        url = (
-            decoded.get("last_seen_url")
-            or (cursor_json_str if not decoded else "")
-            or ""
-        )
-        snippet = (
-            decoded.get("last_seen_text_snippet")
-            or cp.get("last_seen_text_snippet")
-            or ""
-        )
-        out: dict = {
-            "last_seen_code_payload_sha256": code_payload_sha,
-            "last_seen_text_sha256": text_sha,
-            "last_seen_url": url,
-            "last_seen_text_snippet": snippet,
-        }
-        return {k: v for k, v in out.items() if v}
-
-    def _save_fandom_checkpoint(self, update: dict | None):
-        """Save Fandom GL content-hash checkpoint.
-
-        Same shape as ``_save_wikiru_checkpoint`` (Wikiru / Fandom
-        are both content-hash cursors with the same last_seen_*
-        fields). t_2885a60d — ``cursor_value`` now carries the
-        canonical active-row-payload sha, not the raw-API/desktop
-        parent sha. The raw parent sha is still embedded in
-        ``cursor_json`` as ``last_seen_text_sha256``.
-
-        ``update`` is typed as ``dict | None`` to match the broader
-        ``_save_*_checkpoint`` contract; the None branch is a
-        defensive no-op (callers pre-check ``should_save=True``).
-        """
-        if not update:
-            return
-        import json
-        cursor_value = update.get("last_seen_code_payload_sha256", "")
-        if not cursor_value:
-            cursor_value = update.get("last_seen_text_sha256", "")
-        cursor_json = json.dumps(update, ensure_ascii=False)
-        db.upsert_checkpoint(
-            source="fandom",
-            account="Fandom_GL",
-            server="GL",
-            cursor_type="content_hash",
-            cursor_value=cursor_value,
-            cursor_json=cursor_json,
-            last_seen_created_at=update.get("last_seen_created_at"),
-            last_seen_text_snippet=update.get("last_seen_text_snippet"),
-        )
-
-    # ── Pocket Tactics checkpoint helpers (t_e99d6284) ─────────────────────
-
-    def _load_pockettactics_checkpoint(self) -> dict | None:
-        """Load Pocket Tactics GL checkpoint.
-
-        Pocket Tactics uses the same ``content_hash`` cursor type as
-        Wikiru / Fandom; the freshness evidence is stored as
-        ``last_seen_article_modified_time`` inside ``cursor_json`` and
-        is consumed by ``PocketTacticsCollector._checkpoint_freshness``.
-        """
-        cp = db.get_checkpoint("pockettactics", "PocketTactics", "GL")
-        if cp is None:
-            return None
-        import json as _json
-        cursor_json = cp.get("cursor_json") or ""
-        try:
-            inner = _json.loads(cursor_json) if cursor_json else {}
-        except Exception:
-            inner = {}
-        # Flatten the cursor_json into the public checkpoint shape so
-        # callers don't need to know about the storage layer's
-        # nested format.
-        out = dict(inner)
-        if "last_seen_text_sha256" not in out and cp.get("cursor_value"):
-            out["last_seen_text_sha256"] = cp["cursor_value"]
-        return out
-
-    def _save_pockettactics_checkpoint(self, update: dict | None):
-        """Save Pocket Tactics GL content-hash + freshness checkpoint.
-
-        ``cursor_value`` is the page body sha (acts as the same
-        ``content_hash`` cursor type that Wikiru / Fandom use so the
-        storage layer's index layout stays symmetric). The full
-        update payload (including the freshness evidence
-        ``last_seen_article_modified_time``) is preserved in
-        ``cursor_json`` so ``_load_pockettactics_checkpoint`` can
-        recover it on the next cycle.
-
-        ``update`` is typed as ``dict | None`` for symmetry with the
-        other ``_save_*_checkpoint`` helpers; the None branch is a
-        defensive no-op (callers pre-check ``should_save=True``).
-        """
-        if not update:
-            return
-        import json
-        cursor_value = update.get("last_seen_text_sha256", "")
-        cursor_json = json.dumps(update, ensure_ascii=False)
-        # t_a212d9d6: the checkpoint row must carry the synthetic post
-        # id (``f"pt_{body_sha[:16]}"`` from the collector). The
-        # collector payload does not echo the post id (the id is
-        # derived from the body sha that already lives in
-        # ``cursor_value``), so we reconstruct it deterministically
-        # here for audit-friendliness.
-        synthetic_post_id = ""
-        if cursor_value:
-            synthetic_post_id = f"pt_{cursor_value[:16]}"
-        db.upsert_checkpoint(
-            source="pockettactics",
-            account="PocketTactics",
-            server="GL",
-            cursor_type="content_hash",
-            cursor_value=cursor_value,
-            cursor_json=cursor_json,
-            last_seen_post_id=synthetic_post_id or None,
-            last_seen_created_at=update.get("last_seen_article_modified_time"),
-            last_seen_text_snippet=update.get("last_seen_text_snippet"),
-        )
-
     def _update_checkpoints(
         self,
         twitter_update: dict | None,
@@ -2900,13 +1883,13 @@ class CodeBot:
         for source_name, update, should_save in decisions:
             if should_save:
                 if source_name == SOURCE_NAME_TWITTER:
-                    self._save_twitter_checkpoint(update)
+                    checkpoints.save_twitter(update)
                     logger.info("Twitter/Nitter checkpoint updated: %s", update)
                 elif source_name == SOURCE_NAME_FACEBOOK:
-                    self._save_facebook_checkpoint(update)
+                    checkpoints.save_facebook(update)
                     logger.info("Facebook checkpoint updated: %s", update)
                 elif source_name == SOURCE_NAME_BAHAMUT:
-                    self._save_bahamut_checkpoint(update)
+                    checkpoints.save_bahamut(update)
                     logger.info(
                         "Bahamut checkpoint updated: %s",
                         _summarize_bahamut_checkpoint(update),
@@ -2916,14 +1899,14 @@ class CodeBot:
                     # 內含 last_seen_text_sha256 / last_seen_url /
                     # last_seen_text_snippet（per
                     # ``WikiruCollector.fetch_recent_posts`` 契約）。
-                    self._save_wikiru_checkpoint(update)
+                    checkpoints.save_wikiru(update)
                     logger.info("Wikiru JP checkpoint updated: %s", update)
                 elif source_name == SOURCE_NAME_FANDOM:
                     # t_80117418: Fandom GL 的 checkpoint 推進。cursor_json
                     # 內含 last_seen_text_sha256 / last_seen_url /
                     # last_seen_text_snippet（per
                     # ``FandomCollector.fetch_recent_posts`` 契約）。
-                    self._save_fandom_checkpoint(update)
+                    checkpoints.save_fandom(update)
                     logger.info("Fandom GL checkpoint updated: %s", update)
                 elif source_name == SOURCE_NAME_POCKETTACTICS:
                     # t_e99d6284: Pocket Tactics GL 6th source
@@ -2932,7 +1915,7 @@ class CodeBot:
                     # / last_seen_parser_row_count / last_seen_url
                     # / last_seen_text_snippet（per
                     # ``PocketTacticsCollector.fetch_recent_posts`` 契約）。
-                    self._save_pockettactics_checkpoint(update)
+                    checkpoints.save_pockettactics(update)
                     logger.info(
                         "Pocket Tactics GL checkpoint updated: %s", update
                     )
@@ -3243,28 +2226,10 @@ class CodeBot:
                     "extraction); %d code(s) written, LLM not invoked.",
                     len(needing_llm), parser_codes,
                 )
-            # t_a212d9d6 Fix #1 + #2 + #4: flatten the resume Layer 2
-            # observations, reconcile once globally, then insert
-            # winners. Mirror of the fresh Step 5 logic — without
-            # this, a Bahamut resume observation could silently win
-            # the reconciliation against a later official Facebook
-            # observation because the reconciler was previously
-            # invoked per-item.
-            resume_post_ids = [
-                item.get("post_id", "") for item in all_extracted
-                if item.get("post_id")
-            ]
-            resume_post_context = build_post_context_lookup(
-                resume_post_ids,
-                fallback_raw_posts=list(needing_llm),
-            )
-            resume_observations = _build_observation_rows(
-                all_extracted, resume_post_context,
-            )
-            resume_winners = (
-                reconcile_same_cycle_observations(resume_observations)
-                if resume_observations else []
-            )
+            # t_a212d9d6 Fix #1 + #2 + #4: shared extraction persistence
+            # (same helper as fresh Step 5). Resume Layer 2 only
+            # sees posts the prior cycle crashed on; the same
+            # baseline gate as fresh Step 5 fires per post_id.
             # Pre-compute cold-start suppression reason for each
             # post_id seen in the resume batch. Resume Layer 2 only
             # sees posts the prior cycle crashed on; the same
@@ -3297,166 +2262,23 @@ class CodeBot:
                         resume_cold_start[rp.get("id", "")] = (
                             "pockettactics_cold_start_baseline"
                         )
-            for winner in resume_winners:
-                code_str = winner.get("code", "")
-                if not code_str:
-                    continue
-                winner_post_id = winner.get("post_id", "")
-                winner_authority = (
-                    resume_post_context.get(winner_post_id, {}).get(
-                        "source_authority"
-                    )
-                    or winner.get("source_authority")
-                    or authority_for_platform("")
-                )
-                item_reward = str(winner.get("reward_description") or "")
-                item_expiry_hint = str(winner.get("expiry_hint") or "")
-                item_source_url = str(winner.get("source_url") or "")
-                suppressed_reason = resume_cold_start.get(winner_post_id)
-                result = db.insert_extracted_code_with_provenance(
-                    post_id=winner_post_id,
-                    code=code_str,
-                    server=winner.get("server", "UNKNOWN"),
-                    source_authority=winner_authority,
-                    reward_description=item_reward,
-                    expiry_hint=item_expiry_hint,
-                    code_in_image=False,
-                    confidence=None,
-                    source_url=item_source_url,
-                    publish_state=(
-                        "baseline_suppressed"
-                        if suppressed_reason is not None else None
-                    ),
-                    publish_suppressed_reason=suppressed_reason,
-                )
-                if result["inserted"]:
-                    metrics["codes_inserted"] = (
-                        metrics.get("codes_inserted", 0) + 1
-                    )
-                    if suppressed_reason is not None:
-                        logger.info(
-                            "  Resume: code BASELINE SUPPRESSED (%s): %s [%s] — "
-                            "first snapshot, not eligible for publish",
-                            suppressed_reason, code_str,
-                            winner.get("server"),
-                        )
-                elif result["provenance_recorded"]:
-                    logger.info(
-                        "  Resume: code %s [%s] already canonicalised; "
-                        "observation recorded as provenance "
-                        "(authority=%s, source_post=%s)",
-                        code_str, winner.get("server"),
-                        winner_authority, winner_post_id,
-                    )
 
-            # Build the set of WINNER OBSERVATION identities to skip.
-            # Each canonical winner is uniquely identified by
-            # ``(code, server, post_id)`` — round-3 fix to avoid
-            # globally skipping a post_id just because it won one code.
-            resume_winner_obs_identities = {
-                (
-                    normalize_code(w.get("code") or ""),
-                    normalize_server(w.get("server") or ""),
-                    w.get("post_id", "") or "",
-                )
-                for w in resume_winners
-            }
-            for obs in resume_observations:
-                obs_post_id = obs.get("post_id", "")
-                if not obs_post_id:
-                    continue
-                code_n = normalize_code(obs.get("code") or "")
-                server_n = normalize_server(obs.get("server") or "")
-                if not code_n or not server_n:
-                    continue
-                if (code_n, server_n, obs_post_id) in resume_winner_obs_identities:
-                    # The canonical row already represents this exact
-                    # observation — skip the duplicate write.
-                    continue
-                code_id = db.get_code_id_by_canonical_identity(
-                    code_n, server_n,
-                )
-                if code_id is None:
-                    continue
-                obs_authority = (
-                    obs.get("source_authority")
-                    or resume_post_context.get(obs_post_id, {}).get(
-                        "source_authority"
-                    )
-                    or authority_for_platform("")
-                )
-                recorded = db.record_code_provenance(
-                    code_id,
-                    source_authority=obs_authority,
-                    post_id=obs_post_id,
-                    post_url=obs.get("source_url") or "",
-                )
-                if recorded:
-                    logger.info(
-                        "  Resume: code %s [%s] loser observation "
-                        "recorded as provenance (authority=%s, "
-                        "source_post=%s)",
-                        code_n, server_n,
-                        obs_authority, obs_post_id,
-                    )
+            resume_result = persist_extractions(
+                all_extracted,
+                fallback_raw_posts=list(needing_llm),
+                cold_start_suppression=resume_cold_start,
+                bahamut_parser_ids=resume_bahamut_parser_ids,
+                parser_marker_intents=resume_parser_marker_intents,
+                resume=True,
+            )
 
-            # t_7ba66bcd: persist the Bahamut parser-handled marker for
-            # any post that the LLM filter's deterministic Bahamut
-            # parser emitted (i.e. posts routed through
-            # ``LLMFineFilter.extract_codes`` rather than the inline
-            # Wikiru / Fandom / Pocket Tactics parsers). Same fail-closed
-            # contract as fresh Step 5: the marker only lands AFTER the
-            # canonical / provenance inserts commit. A crash before that
-            # leaves the post eligible (no marker), and the next cycle
-            # re-parses it — the UNIQUE(code, server) index prevents
-            # duplicate publishes even if the parser succeeds twice.
-            for post_id in resume_bahamut_parser_ids:
-                try:
-                    db.mark_parser_handled(post_id, "bahamut")
-                except Exception as exc:  # noqa: BLE001 — never fatal
-                    logger.warning(
-                        "t_7ba66bcd: resume mark_parser_handled failed "
-                        "for Bahamut post_id=%s: %s; the next cycle will "
-                        "re-run the deterministic parser (regression-safe)",
-                        post_id, exc,
-                    )
-
-            # t_cdaf93c5 B1: persist the Wikiru / Fandom / Pocket
-            # Tactics / Facebook parser-handled marker intents in the
-            # same AFTER-insert block. The dispatch loop above
-            # collected ``(post_id, parser_label)`` tuples without
-            # committing any marker; we flush them here, after every
-            # canonical winner insert + provenance recording for the
-            # resume batch has committed. A fault in any prior
-            # persistence step leaves the marker count at 0 for that
-            # post so the next cycle reselects it (the parser /
-            # UNIQUE(code, server) index guard the dedup).
-            resume_parser_markers_written = 0
-            for post_id, parser_label in resume_parser_marker_intents:
-                if not post_id:
-                    continue
-                try:
-                    db.mark_parser_handled(post_id, parser_label)
-                    resume_parser_markers_written += 1
-                except Exception as exc:  # noqa: BLE001 — never fatal
-                    logger.warning(
-                        "t_cdaf93c5 B1: resume mark_parser_handled "
-                        "failed for %s post_id=%s: %s; the next cycle "
-                        "will re-run the deterministic parser "
-                        "(regression-safe, no data loss)",
-                        parser_label, post_id, exc,
-                    )
-            if resume_parser_markers_written:
+            metrics["codes_inserted"] = (
+                metrics.get("codes_inserted", 0) + resume_result.inserted
+            )
+            if resume_result.parser_markers_written:
                 metrics["parser_markers_written"] = (
                     metrics.get("parser_markers_written", 0)
-                    + resume_parser_markers_written
-                )
-                logger.info(
-                    "t_cdaf93c5 B1: persisted parser-handled marker for "
-                    "%d resume Wikiru/Fandom/PocketTactics/Facebook "
-                    "post(s) AFTER insert + provenance; next cycle's "
-                    "resume query will skip them",
-                    resume_parser_markers_written,
+                    + resume_result.parser_markers_written
                 )
 
         # Layer 3: extracted but unpublished → publisher
@@ -3478,66 +2300,47 @@ class CodeBot:
         resume_deferred_ids: set[int] = set()
         if unpublished:
             logger.info("Resume: publishing %d unpublished codes", len(unpublished))
-            # t_fcd26825: mirror Step 7's logic — cross-server composite first,
-            # one payload total; omitted entries stay unpublished with warning.
-            cross_text, cross_kept, cross_per_server = format_cross_server_composite_post(
-                unpublished,
-                hashtag_set_index=0,
-            )
-            cross_omitted: list[dict] = []
-            batch_payloads: list[tuple[list[int], str]] = []
-            single_payloads: list[tuple[int, str]] = []
-            skipped: list[dict] = []
-            if cross_text is not None and cross_kept:
-                all_kept_ids = [e["id"] for e in cross_kept]
-                batch_payloads = [(all_kept_ids, cross_text)]
-                cross_omitted = [e for e in unpublished if e["id"] not in all_kept_ids]
-                if cross_omitted:
-                    # t_c2fe4465: these IDs were processed by resume this cycle
-                    # but omitted due to 300-grapheme overflow. Track them so
-                    # Step 7 excludes them and no second publish_batch fires.
-                    # t_00632196 R2: also serves as the "skip Step 7 entirely"
-                    # signal — non-empty set means resume had overflow.
-                    resume_deferred_ids = {e["id"] for e in cross_omitted}
+            # t_fcd26825: mirror Step 7's logic — the same pure planner
+            # (pipeline/publishing.py) plans cross-server composite first,
+            # one payload total; omitted entries are structured and stay
+            # unpublished with a warning.
+            plan = build_publish_plan(unpublished)
+            if plan.skipped:
+                # t_c2fe4465: these IDs were processed by resume this cycle
+                # but omitted due to 300-grapheme overflow (or formatter
+                # rejection in fallback). Track them so Step 7 excludes
+                # them and no second publish_batch fires.
+                # t_00632196 R2: also serves as the "skip Step 7 entirely"
+                # signal — non-empty set means resume had overflow.
+                resume_deferred_ids = plan.deferred_ids
+                if plan.used_fallback:
+                    logger.warning(
+                        "Resume: skipped %d code(s) — formatter could not fit "
+                        "the full code in a 300-grapheme post; left unpublished",
+                        len(plan.skipped),
+                    )
+                else:
                     omitted_by_server: dict[str, int] = {}
-                    for e in cross_omitted:
+                    for e in plan.skipped:
                         srv = e.get("server", "UNKNOWN")
                         omitted_by_server[srv] = omitted_by_server.get(srv, 0) + 1
                     logger.warning(
                         "Resume: %d code(s) omitted due to 300-grapheme limit "
                         "(per-server breakdown: %s); left unpublished",
-                        len(cross_omitted), omitted_by_server,
-                    )
-            else:
-                # Cross-server didn't fit or returned nothing — fall back to
-                # per-server composite path (same as Step 7 fallback).
-                batch_payloads, single_payloads, skipped = _build_publish_payloads(
-                    unpublished,
-                )
-                if skipped:
-                    # t_00632196 R2: per-server fallback also tracks skipped
-                    # IDs as resume_deferred_ids. Without this, a resume that
-                    # falls back to per-server composite and still overflows
-                    # would NOT signal Step 7 to skip — and we'd violate the
-                    # one-publish_batch-per-cycle invariant.
-                    resume_deferred_ids = {e["id"] for e in skipped}
-                    logger.warning(
-                        "Resume: skipped %d code(s) — formatter could not fit "
-                        "the full code in a 300-grapheme post; left unpublished",
-                        len(skipped),
+                        len(plan.skipped), omitted_by_server,
                     )
             published_batches = 0
-            if batch_payloads:
-                published_batches = self.publisher.publish_batch(batch_payloads)
+            if plan.batches:
+                published_batches = self.publisher.publish_batch(plan.batches)
                 metrics["published_count"] = metrics.get("published_count", 0) + published_batches
             published_singles = 0
-            if single_payloads:
-                published_singles = self.publisher.publish_new_codes(single_payloads)
+            if plan.singles:
+                published_singles = self.publisher.publish_new_codes(plan.singles)
             metrics["published_count"] = metrics.get("published_count", 0) + published_singles
             metrics["published_batches"] = metrics.get("published_batches", 0) + published_batches
             metrics["published_singles"] = metrics.get("published_singles", 0) + published_singles
             # t_fcd26825: published_skipped = omitted (cross-server) or formatter-skipped (per-server)
-            metrics["published_skipped"] = len(cross_omitted) or len(skipped)
+            metrics["published_skipped"] = len(plan.skipped)
 
         # t_f8b16b11 F2: return the per-call LLM failure list so the
         # caller (run_cycle) can fail-closed when the resume LLM step
@@ -3766,7 +2569,7 @@ class CodeBot:
         ``([], None)``. The collector is NOT called; no exception is
         raised; no ``bahamut_source_unavailable`` tag is appended.
 
-        Round-3: ``_load_bahamut_checkpoint`` sets a corruption marker
+        Round-3: ``checkpoints.load_bahamut`` sets a corruption marker
         on the checkpoint dict when the persisted ``cursor_json`` is
         truncated, invalid JSON, or decoded to a non-dict top-level.
         We must NOT forward a corrupted checkpoint to the collector
@@ -3985,8 +2788,9 @@ class CodeBot:
              presence.
           5. ``publisher_formatter`` — delegates to
              ``publisher.formatter.health_check_formatter`` for the
-             default ``TW`` server. The check runs against the in-repo
-             fixtures (no DB / no network), so it is safe at cold start.
+             default ``TW`` server. The check prefers real unpublished
+             DB codes and falls back to the in-repo fixtures (no
+             network either way), so it is safe at cold start.
 
         Returns:
             ``{"ok": bool, "checks": [{"name", "ok", "detail"}, ...]}``

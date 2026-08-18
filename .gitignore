@@ -52,6 +52,7 @@ backups/
 
 # ── Local coding-agent artifacts ─────────────────────────────────────────────
 .commandcode/
+.pi/
 
 # ── Editor / OS swap and metadata ────────────────────────────────────────────
 *.swp

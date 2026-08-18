@@ -1,5 +1,45 @@
 # Changelog
 
+## v1.4.0 — 2026-08-18
+
+### English
+
+#### Changed
+
+- Split the run-cycle logic out of `main.py` into a new `pipeline/` package (publication planning, extraction persistence) with `storage/checkpoints.py` for checkpoint serialization; `main.py` now orchestrates the extracted stages.
+- Unified fresh-cycle and resume publication planning behind one planner so cross-server composite batches and per-server fallback behavior are decided in a single place.
+- Moved checkpoint serialization out of `CodeBot` into `storage/checkpoints.py`; the module now resolves the database lazily at call time.
+- Hardened the lazy `_db()` resolver in `storage/checkpoints.py` and `pipeline/extraction_persistence.py`: the modules now fall back to a real import when `storage` has not been imported yet, so they work standalone instead of raising `KeyError`/`AttributeError` depending on call-site import order.
+
+#### Removed
+
+- Removed three dead legacy environment keys from `config.py` and `.env.example`: `TWITTER_COLD_START_LIMIT`, `TWITTER_INCREMENTAL_LIMIT`, `TWITTER_FETCH_RETRIES`. No code read them; collectors use the `NITTER_*` variants. `TWITTER_FETCH_DELAY_SECONDS` and `TWITTER_ACCOUNTS` are unchanged and still live.
+- Removed the legacy formatter APIs (`format_bluesky_post`, `format_tweet`, `format_composite_post`) and their tests; no in-repo caller remained.
+
+#### Upgrade notes
+
+- No environment, schema, or database migration is required. Removing the three dead `TWITTER_*` keys is optional; stale values in an existing `.env` are ignored.
+- This is a minor release: the legacy formatter API removal is a breaking change for out-of-repo scripts that imported those functions. The release branch remains a clean runtime snapshot (tests, scripts, and internal docs stay on `main`).
+
+### 繁體中文
+
+#### 變更
+
+- 將 run-cycle 邏輯從 `main.py` 拆分至新的 `pipeline/` 套件（publication planning、extraction persistence），checkpoint 序列化移至 `storage/checkpoints.py`；`main.py` 現在只負責編排已拆分的階段。
+- 統一 fresh-cycle 與 resume 的 publication planning，cross-server composite batch 與 per-server fallback 行為現在由單一 planner 決定。
+- 將 checkpoint 序列化移出 `CodeBot` 至 `storage/checkpoints.py`；模組現在於呼叫時才惰性解析資料庫。
+- 強化 `storage/checkpoints.py` 與 `pipeline/extraction_persistence.py` 的惰性 `_db()` resolver：當 `storage` 尚未被 import 時會退回真實 import，模組可獨立運作，不再因呼叫端 import 順序而拋 `KeyError`/`AttributeError`。
+
+#### 移除
+
+- 從 `config.py` 與 `.env.example` 移除三個沒有讀取者的 legacy 環境變數：`TWITTER_COLD_START_LIMIT`、`TWITTER_INCREMENTAL_LIMIT`、`TWITTER_FETCH_RETRIES`。collector 使用的是 `NITTER_*` 變數；`TWITTER_FETCH_DELAY_SECONDS` 與 `TWITTER_ACCOUNTS` 維持不變且仍在使用。
+- 移除 legacy formatter API（`format_bluesky_post`、`format_tweet`、`format_composite_post`）及其測試；repo 內已無 caller。
+
+#### 升級注意事項
+
+- 不需要新增環境設定、schema 或 database migration。移除三個死 `TWITTER_*` key 是選配；既有 `.env` 中的殘留值會被忽略。
+- 此為 minor release：legacy formatter API 移除對 repo 外部 import 這些函式的 script 是 breaking change。release 分支維持精簡 runtime 快照定位（tests、scripts 與內部文件保留在 `main`）。
+
 ## v1.3.3 — 2026-08-10
 
 ### English

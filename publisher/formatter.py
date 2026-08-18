@@ -109,237 +109,12 @@ def _count_graphemes(text: str) -> int:
     return count
 
 
-def _truncate_code_to_fit(code: str, max_graphemes: int) -> str:
-    """Truncate a code to fit within max_graphemes, appending a char-count indicator."""
-    # Count graphemes (one ASCII char = one grapheme for our purposes)
-    if len(code) <= max_graphemes:
-        return code
-    # Leave room for "Code: " prefix + " ({N} chars)" suffix
-    suffix = f" ({len(code)} chars)"
-    suffix_g = len(suffix)
-    available = max_graphemes - len("Code: ") - suffix_g
-    if available <= 0:
-        # Even the suffix doesn't fit — return empty with indicator
-        return f"[{len(code)}-char code truncated]"
-    return code[:available] + suffix
-
-
-def format_bluesky_post(
-    code: str,
-    server: str,
-    reward_description: str | None = None,
-    expiry_hint: str | None = None,
-    source_url: str | None = None,
-    code_in_image: bool = False,
-) -> str:
-    """
-    Format a code entry into a Bluesky post-ready string (max 300 graphemes).
-
-    Args:
-        code: The redeem code string.
-        server: Server code (EN/JP/TW).
-        reward_description: Optional reward description.
-        expiry_hint: Optional expiry text.
-        source_url: Optional source URL (may be truncated/stripped to fit limit).
-        code_in_image: Whether the code was in an image.
-
-    Returns:
-        Formatted post text within Bluesky's 300-grapheme limit.
-        Codes that exceed the per-post budget are truncated with a char count indicator.
-    """
-    server_info = config.SERVER_TAGS.get(server, {})
-    hashtag_set = config.PUBLISH_HASHTAG_SETS[0]
-
-    label = server_info.get("label", server)
-    server_tag = server_info.get("hashtag", "")
-    expiry_hint = _normalize_expiry_hint(server, expiry_hint)
-
-    # Build the tag line first so we can measure actual overhead
-    all_tags = list(hashtag_set)
-    if server_tag:
-        all_tags.append(server_tag)
-    tag_line = " ".join(all_tags)
-
-    # Dynamic overhead: header (26 G) + newline (1 G) + "Code: " prefix (6 G) + tag_line (variable)
-    # header: "🕰️ [X] New Redeem Code" = 26 graphemes (label length doesn't change this)
-    # newline after header = 1
-    # "Code: " prefix = 6 graphemes
-    # tags: varies by random hashtag set selection
-    tag_line_g = _count_graphemes(tag_line)
-    _STRUCTURAL_OVERHEAD_G = 26 + 1 + 6 + tag_line_g
-
-    # Budget available for code + optional metadata lines
-    code_budget = 300 - _STRUCTURAL_OVERHEAD_G
-
-    # Truncate code if it exceeds available budget; preserve readability via suffix
-    display_code = _truncate_code_to_fit(code, code_budget)
-
-    # Build core content first
-    core_parts = [
-        f"🕰️ [{label}] New Redeem Code",
-        "",
-        f"Code: {display_code}",
-    ]
-
-    if reward_description:
-        core_parts.append(f"🎁 {reward_description}")
-
-    if expiry_hint:
-        core_parts.append(f"⏰ {expiry_hint}")
-
-    if code_in_image:
-        core_parts.append("🖼️ Code embedded in image — processed by vision AI")
-
-    # Build hashtag line
-    all_tags = list(hashtag_set)
-    if server_tag:
-        all_tags.append(server_tag)
-    tag_line = " ".join(all_tags)
-
-    # Full post with source appended
-    full_text = "\n".join(core_parts)
-    if source_url:
-        full_text += f"\n🔗 Source: {source_url}"
-    full_text += "\n" + tag_line
-
-    # Truncate to fit 300 graphemes if needed
-    grapheme_count = _count_graphemes(full_text)
-    if grapheme_count <= 300:
-        return full_text
-
-    # Need to truncate — deterministic priority:
-    # 1. Strip source URL (or reduce to bare domain)
-    # 2. Truncate reward_description
-    # 3. Drop reward entirely
-    # Core structure: header + code + expiry + tags must always remain.
-
-    truncated = full_text
-
-    # Strategy 1: strip full source URL
-    if source_url and "Source:" in truncated:
-        truncated = re.sub(r"\n🔗 Source: .+", "", truncated)
-        if _count_graphemes(truncated) <= 300:
-            return truncated
-
-    # Strategy 2: shorten source to bare domain
-    if source_url:
-        from urllib.parse import urlparse
-        try:
-            parsed = urlparse(source_url)
-            bare = parsed.netloc or parsed.path
-            truncated = "\n".join(core_parts)
-            if reward_description:
-                truncated += f"\n🎁 {reward_description}"
-            if expiry_hint:
-                truncated += f"\n⏰ {expiry_hint}"
-            if code_in_image:
-                truncated += "\n🖼️ Code embedded in image — processed by vision AI"
-            truncated += f"\n🔗 {bare}"
-            truncated += "\n" + tag_line
-            if _count_graphemes(truncated) <= 300:
-                return truncated
-        except Exception:
-            pass
-
-    # Strategy 3: truncate reward description to first 30 graphemes
-    if reward_description:
-        truncated = "\n".join(core_parts)
-        short_reward = reward_description
-        while _count_graphemes(short_reward) > 30 and len(short_reward) > 5:
-            short_reward = short_reward[:-2]
-        truncated += f"\n🎁 {short_reward}..."
-        if expiry_hint:
-            truncated += f"\n⏰ {expiry_hint}"
-        if code_in_image:
-            truncated += "\n🖼️ Code embedded in image — processed by vision AI"
-        truncated += "\n" + tag_line
-        if _count_graphemes(truncated) <= 300:
-            return truncated
-
-    # Strategy 4: drop reward entirely (keep header + code + expiry + tags)
-    if reward_description:
-        truncated = "\n".join(core_parts[:3])  # header + blank + code
-        if expiry_hint:
-            truncated += f"\n⏰ {expiry_hint}"
-        if code_in_image:
-            truncated += "\n🖼️ Code embedded in image — processed by vision AI"
-        truncated += "\n" + tag_line
-        if _count_graphemes(truncated) <= 300:
-            return truncated
-
-    # Strategy 5: no reward, try shortening expiry to fit
-    # Start from core = header + blank + code + expiry + tags (without reward)
-    for expiry_max_g in (200, 150, 100, 50):
-        base = "\n".join(core_parts[:3])  # header + blank + code
-        if expiry_hint:
-            # truncate expiry to expiry_max_g graphemes
-            truncated_expiry = expiry_hint
-            while _count_graphemes(truncated_expiry) > expiry_max_g and len(truncated_expiry) > 3:
-                truncated_expiry = truncated_expiry[:-2]
-            base += f"\n⏰ {truncated_expiry}"
-        if code_in_image:
-            base += "\n🖼️ Code embedded in image — processed by vision AI"
-        candidate = base + "\n" + tag_line
-        if _count_graphemes(candidate) <= 300:
-            return candidate
-
-    # Strategy 6: ultra-compact fallback — header + code + tags only (drop expiry/reward)
-    base = "\n".join(core_parts[:3])
-    if code_in_image:
-        base += "\n🖼️ Code embedded in image"
-    candidate = base + "\n" + tag_line
-    if _count_graphemes(candidate) <= 300:
-        return candidate
-
-    # Final fail-safe: hard-truncate full_text to 300 graphemes
-    # This should never be reached given the strategies above, but
-    # acts as a last-resort guard to prevent >300 output.
-    result = ""
-    for char in unicodedata.normalize("NFC", full_text):
-        cat = unicodedata.category(char)
-        if cat.startswith("M"):
-            continue
-        if _count_graphemes(result + char) > 300:
-            break
-        result += char
-    # Restore NFC
-    result = unicodedata.normalize("NFC", result)
-    return result
-
-
-# Keep old name as alias for backward compatibility during transition
-format_tweet = format_bluesky_post
-
-
-# ──────────────────────────────────────────────────────────────────────────────
-# Composite multi-code posts (t_8d2585d2 / Blocker 1)
-# ──────────────────────────────────────────────────────────────────────────────
-#
-# When the publishable queue contains 2+ codes for the same server within
-# one cycle, the operator-facing message is a single thread-style post
-# listing all codes. This cuts the per-cycle post count from N to ⌈N/k⌉
-# and is the standard "weekly code drop" pattern.
-#
-# The composite post is intentionally simple: a header line, a bullet list
-# of "Code: <code>" lines, optional shared expiry, and the hashtag footer.
-# Per-code reward descriptions are joined when present, comma-separated.
-#
-# Fallback: if the composite would exceed 300 graphemes, the formatter
-# trims the trailing code lines until it fits. If only one code survives
-# the trim, the caller is expected to use format_bluesky_post instead.
-
-
-COMPOSITE_HEADER_G = 0  # filled in by _composite_overhead()
-COMPOSITE_BULLET_G = 7   # " • " prefix (1 space + bullet + 1 space)
-
-
 def _composite_overhead(server: str, hashtag_set: list[str], server_tag: str) -> int:
-    """Compute fixed-grapheme overhead for a composite post.
+    """Compute fixed-grapheme overhead for a legacy composite post.
 
     Overhead = header line + blank line + hashtag footer line.
-    Per-code line cost is `len(code) + COMPOSITE_BULLET_G` (only first
-    code uses the bullet prefix to keep the list tidy; rest use newline +
-    2-space indent. Caller's `_composite_body_for_code` handles that).
+    Used by ``split_into_composite_batches``'s conservative bin-packing
+    estimate (health-check path).
     """
     server_info = config.SERVER_TAGS.get(server, {})
     label = server_info.get("label", server)
@@ -358,152 +133,6 @@ def _composite_overhead(server: str, hashtag_set: list[str], server_tag: str) ->
         + 1   # newline before footer
         + _count_graphemes(footer_line)
     )
-
-
-def _composite_body_for_code(
-    code: str,
-    reward_description: str | None,
-    expiry_hint: str | None,
-    is_first: bool,
-) -> str:
-    """Build a single line for a code inside a composite post.
-
-    Format:
-        • <code>  — <reward>   (first line, uses bullet)
-        <code>   — <reward>    (subsequent, no bullet)
-    """
-    parts = [code]
-    if reward_description:
-        parts.append(f"— {reward_description}")
-    line = " ".join(parts)
-    prefix = "• " if is_first else "  "
-    return prefix + line
-
-
-def format_composite_post(
-    codes: list[dict],
-    server: str,
-    hashtag_set_index: int = 0,
-) -> tuple[str | None, list[dict]]:
-    """
-    Format a multi-code composite Bluesky post.
-
-    Args:
-        codes: List of code-entry dicts, each with at least:
-            - code (str)
-            - reward_description (str | None, optional)
-            - expiry_hint (str | None, optional)
-            Order in the input is preserved in the output.
-        server: Server code (EN/JP/TW). All codes must share the same
-            server; mixing is rejected by returning (None, []).
-        hashtag_set_index: Which entry of config.PUBLISH_HASHTAG_SETS to
-            use for the footer (matches format_bluesky_post's behavior).
-
-    Returns:
-        Tuple ``(text, kept_codes)``:
-            * ``text`` — Formatted post text within Bluesky's 300-grapheme
-              limit, or None if the input is empty / mixed-server / no
-              code survived the budget check. None means caller should
-              skip or fall back to per-code ``format_bluesky_post``.
-            * ``kept_codes`` — Exact subset of input codes that fit in
-              the returned post. This is the source of truth: the
-              caller MUST use these codes for ``mark_published`` /
-              ``record_publish_attempt`` to avoid marking a code_id as
-              published when its code is NOT visible in the post text.
-              Empty list when ``text`` is None.
-
-    Behavior:
-        * 0 codes → (None, []).
-        * Mixed server → (None, []) — caller should split per server.
-        * Single code → composite post with that one code in kept_codes.
-        * Composite exceeding 300 graphemes → trailing codes are dropped
-          one at a time until the post fits. The kept_codes list reflects
-          exactly which codes appear in the final text. If only the
-          header line remains (nothing survived), returns (None, []).
-    """
-    if not codes:
-        return None, []
-
-    # All codes must share a server
-    for entry in codes:
-        if str(entry.get("server", server)).upper() != server.upper():
-            return None, []
-
-    server_info = config.SERVER_TAGS.get(server, {})
-    label = server_info.get("label", server)
-    server_tag = server_info.get("hashtag", "")
-    hashtag_set = config.PUBLISH_HASHTAG_SETS[hashtag_set_index]
-
-    all_tags = list(hashtag_set)
-    if server_tag:
-        all_tags.append(server_tag)
-    tag_line = " ".join(all_tags)
-
-    header_line = f"🕰️ [{label}] New Redeem Codes"
-
-    overhead = _composite_overhead(server, hashtag_set, server_tag)
-    # Per-line cost = "\n" + "  " indent (2 G) + code + optional " — <reward>"
-    # We use 2-space indent (not bullet) for non-first lines to fit more
-    # codes in the 300 budget. The bullet is reserved for the first line.
-    PER_LINE_OVERHEAD_G = 1 + 2  # newline + indent
-
-    MAX_BODY_G = 300 - overhead
-
-    # Build body, truncating trailing codes until it fits.
-    # Each entry's expiry is added to the FIRST line of that code's block
-    # only if it has a reward; we keep rewards first, expiry inline
-    # (matches the per-code formatter's spirit without exploding graphemes).
-    body_lines: list[str] = []
-    body_g = 0
-    kept_entries: list[dict] = []
-    for idx, entry in enumerate(codes):
-        code = entry["code"]
-        reward = entry.get("reward_description")
-        expiry = _normalize_expiry_hint(server, entry.get("expiry_hint"))
-
-        is_first = idx == 0
-        line = _composite_body_for_code(code, reward, expiry, is_first)
-        line_g = _count_graphemes(line)
-        # First line uses bullet; only the first one pays the "• " cost
-        # over the 2-space indent.
-        if not is_first:
-            line_g += 0  # indent is included in PER_LINE_OVERHEAD_G
-        cost = line_g + (0 if body_lines else 0) + (
-            PER_LINE_OVERHEAD_G if body_lines else 0
-        )
-        if body_g + cost > MAX_BODY_G:
-            # Cannot fit this code; stop here. Trailing codes are
-            # excluded from kept_entries so the caller can route them
-            # to single-payload path (single_code / per-code fallback).
-            break
-        body_lines.append(line)
-        body_g += cost
-        kept_entries.append(entry)
-
-    if not body_lines:
-        return None, []  # nothing survived the trim
-
-    body = "\n".join(body_lines)
-    full = f"{header_line}\n\n{body}\n{tag_line}"
-    # Final safety net: if still over 300, hard-trim the body.
-    if _count_graphemes(full) > 300:
-        # Truncate body until it fits
-        while body_lines and _count_graphemes(
-            f"{header_line}\n\n{body}\n{tag_line}"
-        ) > 300:
-            body_lines.pop()
-            if body_lines:
-                body = "\n".join(body_lines)
-                # Mirror body_lines trim on kept_entries: drop the last
-                # entry we appended. This keeps kept_entries in lock-step
-                # with the body so the post text and the marked codes
-                # never disagree.
-                if kept_entries:
-                    kept_entries.pop()
-            else:
-                return None, []
-            full = f"{header_line}\n\n{body}\n{tag_line}"
-    return full, kept_entries
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -528,8 +157,8 @@ def format_composite_post(
 #   #Reverse1999 #リバース1999 #重返未來1999
 #
 # 設計原則：
-#   * 一個 entry 也走同樣的 compact skeleton；沒有「單碼特例」（single-code
-#     legacy 格式 = format_bluesky_post 產品格式，已經退役）。
+#   * 一個 entry 也走同樣的 compact skeleton；沒有「單碼特例」
+#     （legacy per-code 產品格式已退役）。
 #   * 公開貼文不展示 reward_description / expiry_hint / 完整 source URL；
 #     這些欄位繼續留在 DB / publish_attempts / log 供審計。
 #   * hashtag 固定三語，去除 server-specific #R1999TW/#R1999JP/#R1999GL
@@ -699,8 +328,7 @@ def format_cross_server_composite_post(
 
     Public posts NEVER include reward_description / expiry_hint / full
     source URL — those stay in DB / publish_attempts / log. Even a single
-    code produces this skeleton (no single-code legacy fallback to
-    format_bluesky_post).
+    code produces this skeleton (no single-code legacy fallback).
 
     Args:
         all_codes: List of code-entry dicts with at least: code, server,
@@ -848,6 +476,11 @@ def split_into_composite_batches(
     """
     Split a list of code entries into (composite_batches, singles).
 
+    Health-check-only helper: ``health_check_formatter`` uses it for its
+    conservative bin-packing consistency check. Product publishing no
+    longer splits per-server batches (Step 7 uses
+    ``format_cross_server_composite_post``).
+
     Args:
         entries: Code entries (must all share `server`).
         server: Server key for this batch.
@@ -858,8 +491,8 @@ def split_into_composite_batches(
     Returns:
         (batches, singles) tuple:
             * batches: list of lists; each inner list is a per-server
-              composite payload suitable for format_composite_post.
-            * singles: codes that should fall back to format_bluesky_post
+              group for the health-check consistency comparison.
+            * singles: codes that would fall back to a single-code path
               (size 1 or 0 cases, or codes with a long reward that
               won't fit the composite even alone).
 
@@ -932,10 +565,11 @@ def split_into_composite_batches(
 # state.
 #
 # It does exactly three things:
-#   1. Format a real first-valid code (from DB or fixture) via format_bluesky_post.
-#   2. Format a real first-valid 3-code group (from DB or fixture) via
-#      format_composite_post. The composite path is the one most likely to
-#      regress on real input, so it deserves the realistic payload.
+#   1. Format a real first-valid code (from DB or fixture) via
+#      format_cross_server_composite_post (the same compact skeleton
+#      Step 7 publishes).
+#   2. Format a real first-valid multi-code group through the same
+#      compact formatter — the path most likely to regress on real input.
 #   3. Verify the outputs fit the Bluesky 300-grapheme limit and contain
 #      the expected substrings.
 #
@@ -1046,9 +680,9 @@ def _load_health_check_codes(server: str, n: int = _HEALTH_CHECK_TARGET_N):
                 )
                 if fx_server != server_u:
                     continue
-                # Normalize to dict shape compatible with format_bluesky_post
-                # / format_composite_post. The fixture has 'text' / 'tweet_url'
-                # but the formatter expects 'code' / 'server' / 'reward_description'
+                # Normalize to the dict shape format_cross_server_composite_post
+                # expects. The fixture has 'text' / 'tweet_url' but the
+                # formatter expects 'code' / 'server' / 'reward_description'
                 # / 'source_url' / 'expiry_hint'.
                 code = fx.get("code")
                 if not code:
@@ -1110,7 +744,7 @@ def health_check_formatter(server: str = "TW") -> dict:
             * checks (list[dict])   — per-check {name, ok, detail}.
             * sample_single (str)   — the formatted single-code post.
             * sample_composite (str | None) — the formatted multi-code post,
-              or None if format_composite_post could not produce one.
+              or None if the compact formatter could not produce one.
             * server (str)          — the server used.
             * max_graphemes (int)   — the budget used for the check.
             * code_source (str)     — "db" / "fixture" / "missing". Tells
