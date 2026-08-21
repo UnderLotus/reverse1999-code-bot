@@ -40,7 +40,7 @@ P3-A 輕量 policy helper 拆分。
   擴充，不代替他們。
 """
 
-from typing import Any, Optional
+from typing import Any
 
 # ── source_unavailable tag 常量 ────────────────────────────────────────────────
 # P1-C / P1-D：這些 tag 同時寫入 `pipeline_runs.source_unavailable` 與
@@ -249,7 +249,7 @@ def should_pipeline_status_fail(
 # `list` 中以統一輸出順序。caller 跟隨順序做 save/log。
 # `update` 在 helper 中保持類型柔性 (不限訂 dict 子型)，
 # caller 會在推新時強換成其獨有的 checkpoint 結構。
-CheckpointDecision = tuple[str, Optional[Any], bool]
+CheckpointDecision = tuple[str, Any | None, bool]
 
 
 def decide_checkpoint_actions(

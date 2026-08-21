@@ -8,13 +8,22 @@ Cycle flow (every CYCLE_INTERVAL_HOURS hours):
 import logging
 import sqlite3
 import time
+from datetime import UTC
 
 import schedule
 
 import config
-from collectors.twitter_collector import TwitterCollector
 from collectors.bahamut_collector import BahamutCollector
 from collectors.facebook_collector import FacebookCollector
+from collectors.fandom_collector import FandomCollector
+
+# t_e99d6284: Pocket Tactics GL 是 Bahamut 替代策略選定的 attributable
+# guide 來源。與既有 5 條 collector 並列，由 ``_collect_pockettactics``
+# wrapper 接入 run_cycle。失敗時僅單獨記
+# `pockettactics_source_unavailable`，不升級 server-level health fail。
+from collectors.pockettactics_collector import PocketTacticsCollector
+from collectors.twitter_collector import TwitterCollector
+
 # t_80117418: t_89f6418c 後續 — 兩條「補充來源」的 collector 接入。
 # Wikiru JP 與 Fandom GL 兩條 wiki / promo page 來源為主流程的
 # 補充資料源，與 Nitter / Facebook / Bahamut 並列為 CodeBot 5 條
@@ -22,42 +31,8 @@ from collectors.facebook_collector import FacebookCollector
 # `wikiru_source_unavailable` / `fandom_source_unavailable`，不
 # 升級為 server-level health fail（兩者非 upstream+fallback pair）。
 from collectors.wikiru_collector import WikiruCollector
-from collectors.fandom_collector import FandomCollector
-# t_e99d6284: Pocket Tactics GL 是 Bahamut 替代策略選定的 attributable
-# guide 來源。與既有 5 條 collector 並列，由 ``_collect_pockettactics``
-# wrapper 接入 run_cycle。失敗時僅單獨記
-# `pockettactics_source_unavailable`，不升級 server-level health fail。
-from collectors.pockettactics_collector import PocketTacticsCollector
-# t_e99d6284: same-cycle reconciliation layer. 在 DB 寫入前，把
-# ``(code, server)`` bucket 內多源觀察合併成單一 canonical row，
-# 權威來源優先（official > public wiki > attributable guide >
-# bahamut），tie-break 用 field quality。Fix the UP9VYKDG regression
-# where a Bahamut 7/13 row silently beat the official 2026/7/19 row.
-# t_a212d9d6: shared extraction persistence lives in the pipeline module.
-# Re-exported here so the existing test imports
-# (``from main import build_post_context_lookup``) stay valid.
-from pipeline.extraction_persistence import (
-    persist_extractions,
-    build_post_context_lookup,
-    _build_observation_rows,
-)
-# Publication planning: fresh Step 7 and resume Layer 3 share one pure
-# planner (pipeline/publishing.py); main.py only executes the plan.
-from pipeline.publishing import build_publish_plan
-# Checkpoint serialization lives in the storage layer (move-first
-# refactor): CodeBot only decides WHEN to load/save, not HOW.
-from storage import checkpoints
 from filters.coarse_filter import coarse_filter
 from llm.fine_filter import LLMFineFilter
-from publisher.formatter import (
-    _count_graphemes,
-    _is_likely_redeem_code,
-    format_cross_server_composite_post,
-    health_check_formatter,
-)
-from publisher.bluesky_bot import BlueskyPublisher
-from storage import db
-from startup_identity import emit_startup_identity_once
 
 # P3-A: 輕量 policy helper 拆分。See main_policy.py docstring + audit D3.
 # 只用於 source health / fallback 判定、checkpoint update policy、
@@ -76,6 +51,36 @@ from main_policy import (
     has_server_health_fail,
     should_pipeline_status_fail,
 )
+
+# t_e99d6284: same-cycle reconciliation layer. 在 DB 寫入前，把
+# ``(code, server)`` bucket 內多源觀察合併成單一 canonical row，
+# 權威來源優先（official > public wiki > attributable guide >
+# bahamut），tie-break 用 field quality。Fix the UP9VYKDG regression
+# where a Bahamut 7/13 row silently beat the official 2026/7/19 row.
+# t_a212d9d6: shared extraction persistence lives in the pipeline module.
+# Re-exported here so the existing test imports
+# (``from main import build_post_context_lookup``) stay valid.
+# No in-repo caller imports it via main today; the re-export is a
+# documented public compatibility surface (ruff-cleanup-plan Phase 1).
+from pipeline.extraction_persistence import (
+    build_post_context_lookup,  # noqa: F401
+    persist_extractions,
+)
+
+# Publication planning: fresh Step 7 and resume Layer 3 share one pure
+# planner (pipeline/publishing.py); main.py only executes the plan.
+from pipeline.publishing import build_publish_plan
+from publisher.bluesky_bot import BlueskyPublisher
+from publisher.formatter import (
+    _count_graphemes,
+    _is_likely_redeem_code,
+    format_cross_server_composite_post,
+)
+from startup_identity import emit_startup_identity_once
+
+# Checkpoint serialization lives in the storage layer (move-first
+# refactor): CodeBot only decides WHEN to load/save, not HOW.
+from storage import checkpoints, db
 
 logging.basicConfig(
     level=logging.INFO,
@@ -199,10 +204,10 @@ def _log_publishable_queue_breakdown(
         # long-running installs. The bot only acts on the not-yet-published
         # set; everything older than 30 days is irrelevant for the "why is
         # the queue empty" question.
-        from datetime import datetime, timezone, timedelta
+        from datetime import datetime, timedelta
 
         cutoff = (
-            datetime.now(timezone.utc).replace(tzinfo=None)
+            datetime.now(UTC).replace(tzinfo=None)
             - timedelta(days=30)
         ).isoformat()
         # t_2b0f061a: also pull publish_state so the breakdown can show
@@ -223,7 +228,7 @@ def _log_publishable_queue_breakdown(
         total = len(rows)
         # SQLite's CURRENT_TIMESTAMP is UTC (no tz suffix), so plain string
         # compare works for ISO-8601 timestamps stored by insert_extracted_code.
-        now_iso = datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+        now_iso = datetime.now(UTC).replace(tzinfo=None).isoformat()
         expired = sum(
             1 for r in rows
             if r["published"] == -1
@@ -268,7 +273,7 @@ def _log_publishable_queue_breakdown(
             "suppressed=%d, dedup_suppressed=%d, already_published=%d, total=%d",
             publishable, expired, suppressed, dedup_suppressed, already_published, total,
         )
-    except Exception as exc:  # noqa: BLE001 — observability must never break the cycle
+    except Exception as exc:  # noqa: BLE001  # observability must never break the cycle
         logger.warning("Queue breakdown logging failed: %s", exc)
 
 
@@ -606,6 +611,19 @@ def _build_bounded_raw_json(post: dict) -> str | None:
     return _json.dumps(bounded, ensure_ascii=False)
 
 
+class _CycleComplete(Exception):
+    """Internal run_cycle() control-flow signal (B012 fix).
+
+    Raised at the "nothing to do" early-exit points inside the try body
+    (no posts collected / no publishable queue). It is caught immediately
+    by run_cycle()'s own ``except _CycleComplete`` and never propagates
+    to callers. It exists so the early exits don't need a ``return``
+    statement: a return inside the try body would be overridden by the
+    finalize logic anyway, and a return inside ``finally`` would swallow
+    BaseExceptions (KeyboardInterrupt / SystemExit).
+    """
+
+
 class CodeBot:
     """Orchestrate the full code-bot pipeline."""
 
@@ -700,6 +718,7 @@ class CodeBot:
             "published_count": 0,
         }
         error_msg: str | None = None
+        cycle_interrupted = False
         # Collector source_unavailable tracking (set by _update_checkpoints)
         self._source_unavailable: list[str] = []
         # H1: per-server Nitter outage signal. Reset at the top of
@@ -938,7 +957,7 @@ class CodeBot:
                     )
                 else:
                     logger.info("No new posts; cycle complete.")
-                return True
+                raise _CycleComplete()
 
             # ── Step 3: Write to DB (upsert_raw_post returns inserted/duplicate) ─
             posts_new = 0
@@ -983,7 +1002,7 @@ class CodeBot:
                     fandom_update=fandom_checkpoint_update,
                     pockettactics_update=pockettactics_checkpoint_update,
                 )
-                return True
+                raise _CycleComplete()
 
             # ── Step 4: Coarse filter (newly inserted posts only — no duplicates) ───
             candidates = []
@@ -1244,9 +1263,24 @@ class CodeBot:
                 pockettactics_update=pockettactics_checkpoint_update,
             )
 
+        except _CycleComplete:
+            # Early "nothing to do" exit (see _CycleComplete docstring).
+            # Fall through to the finalize path; the return value is
+            # decided after the finally block, from error_msg.
+            pass
+
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
-            logger.exception("Cycle failed: %s", exc)
+            logger.exception("Cycle failed")
+
+        except BaseException as exc:
+            # KeyboardInterrupt/SystemExit must propagate after the finally
+            # block, but the durable run record must not claim success.
+            cycle_interrupted = True
+            detail = str(exc)
+            error_msg = type(exc).__name__ + (f": {detail}" if detail else "")
+            logger.warning("Cycle interrupted by %s", type(exc).__name__)
+            raise
 
         finally:
             # ── Step 9: Finish pipeline run (always) ──────────────────────────
@@ -1302,13 +1336,15 @@ class CodeBot:
             #     loss makes the cycle's primary extraction objective
             #     incomplete; the status must reflect that. This
             #     preserves the F2 test_f2_fail_closed contract.
+            #   * cycle_interrupted — KeyboardInterrupt/SystemExit still
+            #     propagate, but the durable run must not be marked done.
             # Single source_unavailable alone (e.g. Facebook with
             # Bahamut OK) is NOT fatal — status stays 'done'.
             llm_extraction_failed = bool(error_msg) and (
                 "llm_extraction_failed" in error_msg
             )
             # P3-A: 將 pipeline_failed 判定改呼叫 main_policy helper。
-            pipeline_failed = should_pipeline_status_fail(
+            pipeline_failed = cycle_interrupted or should_pipeline_status_fail(
                 server_health_fail, llm_should_alarm, llm_extraction_failed,
             )
             # P1-D: write the source_unavailable list to the dedicated
@@ -1332,13 +1368,21 @@ class CodeBot:
             except Exception as cleanup_exc:
                 logger.warning("cleanup_raw_data() failed (non-fatal): %s", cleanup_exc)
             logger.info("=== Cycle complete (run_id=%d, error=%s) ===", run_id, error_msg)
-            # Fail-closed: return False if any error was recorded. P1-C
-            # changed the meaning of "fatal" — only server_health_fail and
-            # the 3-cycle LLM alarm flip pipeline status to "failed", but
-            # smoke still needs to alert on any visible error (single
-            # source outage, etc.). The error_msg column is the single
-            # source of truth for "did anything go wrong this cycle".
-            return error_msg is None
+
+        # Fail-closed: return False if any error was recorded. P1-C
+        # changed the meaning of "fatal" — only server_health_fail and
+        # the 3-cycle LLM alarm flip pipeline status to "failed", but
+        # smoke still needs to alert on any visible error (single
+        # source outage, etc.). The error_msg column is the single
+        # source of truth for "did anything go wrong this cycle".
+        #
+        # B012 fix: this return lives AFTER the try/except/finally,
+        # not inside ``finally``. A return inside ``finally`` would
+        # silently swallow BaseExceptions (KeyboardInterrupt /
+        # SystemExit) raised mid-cycle. From here, those still run the
+        # finalize + cleanup above and then propagate normally; the
+        # Exception path and the clean path return exactly as before.
+        return error_msg is None
 
     def _update_checkpoints(
         self,
@@ -1392,8 +1436,6 @@ class CodeBot:
         # 升級條件。
         wikiru_failed = not self._wikiru_ok
         fandom_failed = not self._fandom_ok
-        # t_e99d6284: Pocket Tactics 同樣有 ok 旗標。
-        pockettactics_failed = not self._pockettactics_ok
 
         # P3-A：原 inline 五段 append 改為呼叫 helper。輸出順序、tag 內容、
         # server_health_fail 升級條件均與 P1-C / P1-D 行為完全一致。

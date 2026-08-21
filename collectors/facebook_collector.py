@@ -12,8 +12,7 @@ import hashlib
 import logging
 import re
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-from typing import Union
+from datetime import UTC, datetime
 
 import requests
 
@@ -64,7 +63,7 @@ def _parse_rfc822(pubdate: str) -> datetime | None:
         return datetime(
             int(year), _RFC822_MONTHS[mon_name], int(day),
             int(hour), int(minute), int(second),
-            tzinfo=timezone.utc,
+            tzinfo=UTC,
         )
     except (ValueError, KeyError):
         return None
@@ -192,12 +191,9 @@ class FacebookCollector:
         Items are returned in oldest→newest chronological order (the feed is
         newest-first, so posts are sorted by parsed pubDate after parsing).
         """
-        try:
-            root = ET.fromstring(xml_text.encode("utf-8"))
-        except ET.ParseError:
-            # Re-raise so fetch_recent_posts can distinguish parse failure from healthy-empty.
-            raise
-
+        # ET.ParseError propagates to fetch_recent_posts so it can
+        # distinguish parse failure from healthy-empty.
+        root = ET.fromstring(xml_text.encode("utf-8"))
         channel = root.find("channel")
         if channel is None:
             logger.warning("No <channel> element in FetchRSS feed")
@@ -276,12 +272,12 @@ class FacebookCollector:
 
         # Sort oldest→newest by parsed pubDate (FetchRSS feed is newest-first).
         # Posts without a parseable pubDate go at the front (oldest assumption).
-        posts.sort(key=lambda p: p["_parsed_dt"] or datetime.min.replace(tzinfo=timezone.utc))
+        posts.sort(key=lambda p: p["_parsed_dt"] or datetime.min.replace(tzinfo=UTC))
         return posts
 
     def fetch_recent_posts(
         self, checkpoint: dict | None = None
-    ) -> tuple[list[dict], dict | None, Union[str, None]]:
+    ) -> tuple[list[dict], dict | None, str | None]:
         """
         Fetch recent Facebook posts from FetchRSS.
 

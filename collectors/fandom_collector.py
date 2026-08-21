@@ -7,8 +7,7 @@ Changed raw HTML is emitted in full; code and expiry decisions belong only to
 
 import hashlib
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import UTC, datetime
 
 import requests
 
@@ -97,7 +96,7 @@ def _build_synthetic_post(
         "id": f"fandom_gl_{text_sha[:12]}",
         "text": text,
         "content_sha256": text_sha,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "has_image": False,
         "is_retweet": False,
         "url": page_url,
@@ -266,8 +265,8 @@ class FandomCollector:
     # ── Public contract ─────────────────────────────────────────────────────
 
     def fetch_recent_posts(
-        self, checkpoint: Optional[dict] = None
-    ) -> tuple[list[dict], Optional[dict]]:
+        self, checkpoint: dict | None = None
+    ) -> tuple[list[dict], dict | None]:
         """Emit the full page whenever its raw HTML changes.
 
         Collection performs transport validation and raw change detection only.
@@ -285,7 +284,7 @@ class FandomCollector:
         slot = {
             "last_seen_text_sha256": parent_sha,
             "raw_source_kind": source_kind,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "observed_at": datetime.now(UTC).isoformat(),
             "last_seen_url": self._page_url,
             "last_seen_text_snippet": content[: config.CHECKPOINT_SNIPPET_MAX_CHARS],
         }

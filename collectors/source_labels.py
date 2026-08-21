@@ -43,8 +43,6 @@ the formatter's allowed-vocabulary test.
 from __future__ import annotations
 
 import re
-from typing import Optional
-
 
 # ── Closed vocabulary ────────────────────────────────────────────────────────
 
@@ -105,7 +103,7 @@ _OFFICIAL_X_HANDLES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _resolve_label_from_db_like(url: str, server: str) -> Optional[str]:
+def _resolve_label_from_db_like(url: str, server: str) -> str | None:
     """
     Server-aware URL resolution for DB-like rows (no platform / account).
 
@@ -194,7 +192,7 @@ def short_label_for(
     account: str,
     url: str = "",
     server: str = "",
-) -> Optional[str]:
+) -> str | None:
     """
     Resolve the short ``Sources:`` label for a raw_posts row.
 

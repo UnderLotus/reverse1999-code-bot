@@ -19,18 +19,15 @@ import hashlib
 import json
 import logging
 import re
+from datetime import UTC, datetime
 from datetime import date as _date
-from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
 import config
-from collectors.retry import (
-    TRANSIENT_EXCEPTIONS,
-    fetch_with_retry,
-)
+from collectors.retry import fetch_with_retry
 from storage.checkpoints import (
     build_transport_checkpoint_update,
     is_transport_checkpoint_v2,
@@ -420,10 +417,12 @@ def _resolve_update_dates_with_year_rollover(
     year = fetched_date.year
 
     def _resolve(month: int, day: int) -> _date:
-        candidate = datetime(year, month, day).date()
+        # Calendar-day arithmetic only: the title carries no time-of-day,
+        # so a plain date (not a naive datetime) is the honest type here.
+        candidate = _date(year, month, day)
         if candidate > fetched_date:
             # Audit scenario: 12/31 observed in mid-January.
-            candidate = datetime(year - 1, month, day).date()
+            candidate = _date(year - 1, month, day)
         return candidate
 
     return {
@@ -520,13 +519,19 @@ def _extract_created_at(header) -> tuple[str, str]:
         ts_str = str(ts) if ts else ""
         if ts_str:
             try:
-                dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
-                created_at = dt.replace(tzinfo=timezone.utc).isoformat()
+                # data-mtime carries no UTC offset. The pipeline has always
+                # attached UTC here; Bahamut displays Taiwan-local times, so
+                # this may actually be +08:00 — but switching would shift
+                # stored created_at values and their ordering vs fetched_at.
+                # That needs live-source evidence (ruff-cleanup-plan 3B);
+                # until then keep the historical semantics explicitly.
+                dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007
+                created_at = dt.replace(tzinfo=UTC).isoformat()
                 return created_at, "post_mtime"
             except ValueError:
                 pass
 
-    fetched = datetime.now(timezone.utc).isoformat()
+    fetched = datetime.now(UTC).isoformat()
     return fetched, "fetched_at"
 
 
@@ -628,7 +633,7 @@ class BahamutCollector:
             # Capture the observation time AFTER the response lands so
             # the timestamp reflects the successful-response moment.
             # See the docstring above for the timeout→success motivation.
-            fetched_at = datetime.now(timezone.utc).isoformat()
+            fetched_at = datetime.now(UTC).isoformat()
             return text, fetched_at, status
 
         return fetch_with_retry(attempt, label="bahamut_jina_reader")
@@ -716,7 +721,7 @@ class BahamutCollector:
                     raise BahamutReaderError("reader_empty_response")
                 if len(body) > cap:
                     raise BahamutReaderError("reader_response_oversize:exceeded_cap")
-                fetched_at = datetime.now(timezone.utc).isoformat()
+                fetched_at = datetime.now(UTC).isoformat()
                 return body, fetched_at, 200
             finally:
                 # Close response and session on every exit path —
@@ -971,7 +976,7 @@ class BahamutCollector:
         checkpoint_update["raw_source_kind"] = checkpoint_update.get(
             "raw_source_kind", "bahamut_jina_co_html" if transport == "jina" else "bahamut_html"
         )
-        checkpoint_update["observed_at"] = checkpoint_update.get("fetched_at") or datetime.now(timezone.utc).isoformat()
+        checkpoint_update["observed_at"] = checkpoint_update.get("fetched_at") or datetime.now(UTC).isoformat()
         prior_slot = transport_checkpoint_slot(checkpoint, transport)
         update = build_transport_checkpoint_update(checkpoint, transport, checkpoint_update)
         if _checkpoint_hash(checkpoint, transport) == raw_sha:

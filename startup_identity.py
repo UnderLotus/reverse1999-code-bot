@@ -55,9 +55,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-from pathlib import Path
 import re
-from typing import Optional
+from pathlib import Path
 
 import config
 
@@ -82,12 +81,12 @@ _MAX_LINE_LENGTH: int = 256
 # middle of a field would let an attacker split the line and inject
 # a second log record that an aggregator could mistake for a
 # distinct event.
-_CONTROL_CHARS_RE: "re.Pattern[str]" = re.compile(
+_CONTROL_CHARS_RE: re.Pattern[str] = re.compile(
     r"[\x00-\x08\x0a-\x1f\x7f]"
 )
 # Whitespace collapse for embedded runs (keeps readability without
 # opening a vertical-tab / form-feed injection vector).
-_WHITESPACE_RUN_RE: "re.Pattern[str]" = re.compile(r"\s+")
+_WHITESPACE_RUN_RE: re.Pattern[str] = re.compile(r"\s+")
 
 # Literal rendered when a field is missing / empty / oversized.
 _UNKNOWN: str = "unknown"
@@ -236,10 +235,10 @@ def _sanitize(value: object) -> str:
 
 
 def _coerce_field(
-    env_value: Optional[str],
+    env_value: str | None,
     config_value: object,
     manifest_value: object,
-    allowlist: "re.Pattern[str]",
+    allowlist: re.Pattern[str],
 ) -> str:
     """Resolve one field's value with the documented priority chain.
 
@@ -328,7 +327,7 @@ def _load_release_manifest(
 
 def build_identity_record(
     *,
-    env: Optional[dict[str, str]] = None,
+    env: dict[str, str] | None = None,
     manifest_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
     """Construct the startup identity record.
@@ -391,9 +390,9 @@ def format_identity_line(record: dict[str, str]) -> str:
 
 
 def emit_startup_identity_once(
-    logger: Optional[logging.Logger] = None,
+    logger: logging.Logger | None = None,
     *,
-    env: Optional[dict[str, str]] = None,
+    env: dict[str, str] | None = None,
 ) -> str:
     """Emit the startup identity line exactly once per process.
 

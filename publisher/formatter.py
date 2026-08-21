@@ -6,11 +6,13 @@ maxGraphemes=300 / maxLength=3000 bytes limit.
 Supports multi-language templates with server tags and reward descriptions.
 """
 
+import json
 import re
+import sqlite3
 import unicodedata
+from pathlib import Path
 
 import config
-
 
 _TIMEZONE_MARKER_RE = re.compile(
     r"\b(?:UTC|GMT|JST|KST|CST|EST|EDT|PST|PDT)\b|\(\s*UTC\s*[+-]",
@@ -583,10 +585,6 @@ def split_into_composite_batches(
 # The function is intentionally synchronous and pure: given the same
 # inputs, the result is the same dict. This makes it safe to run from
 # cron, from a CI smoke job, or from a manual operator check.
-
-import json
-import sqlite3
-from pathlib import Path
 
 
 HEALTH_CHECK_MAX_GRAPHEMES = 300

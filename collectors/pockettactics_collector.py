@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import requests
 
@@ -216,7 +216,7 @@ class PocketTacticsCollector:
             "last_seen_text_sha256": body_sha,
             "last_seen_article_modified_time": effective_freshness,
             "raw_source_kind": source_kind,
-            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "observed_at": datetime.now(UTC).isoformat(),
             "last_seen_url": POCKETTACTICS_URL,
             "last_seen_text_snippet": snippet,
         }

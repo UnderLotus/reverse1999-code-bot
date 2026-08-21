@@ -41,9 +41,6 @@ the formatter aggregates labels from ALL observing sources.
 
 from __future__ import annotations
 
-from typing import Optional
-
-
 # ── Closed authority labels ────────────────────────────────────────────────
 
 OFFICIAL = "official"

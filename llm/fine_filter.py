@@ -11,17 +11,17 @@ separate vision model.
 
 import base64
 import json
-from collections import Counter
 import logging
 import time
 import urllib.parse
-from typing import Optional
+from collections import Counter
 
 import requests
 from openai import APIError, OpenAI
 
 import config
 import storage.db as db
+from llm.batching import make_batches
 from llm.prompts import (
     BAHAMUT_SYSTEM_PROMPT,
     FACEBOOK_TW_SYSTEM_PROMPT,
@@ -35,7 +35,6 @@ from llm.prompts import (
     select_system_prompt,
     system_prompt_from_user_prompt,
 )
-from llm.batching import make_batches
 
 # Re-export for test compatibility
 __all__ = [
@@ -839,7 +838,7 @@ class LLMFineFilter:
 
         return results
 
-    def _vision_extract(self, image_url: str) -> Optional[str]:
+    def _vision_extract(self, image_url: str) -> str | None:
         """
         Download an image and use the primary multimodal model to extract code text.
 

@@ -53,7 +53,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Callable, Optional, Tuple, Type, TypeVar
+from collections.abc import Callable
 
 import requests
 
@@ -70,15 +70,12 @@ logger = logging.getLogger(__name__)
 # with a single line. ``ReadTimeout`` covers partial reads; ``Timeout`` is
 # the documented base for both connect + read timeouts. ``ChunkedEncodingError``
 # is included because Fandom sometimes truncates the chunked transfer mid-page.
-TRANSIENT_EXCEPTIONS: Tuple[Type[BaseException], ...] = (
+TRANSIENT_EXCEPTIONS: tuple[type[BaseException], ...] = (
     requests.ConnectionError,
     requests.Timeout,
     requests.ReadTimeout,
     requests.exceptions.ChunkedEncodingError,
 )
-
-
-T = TypeVar("T")
 
 
 def _retry_backoff_schedule() -> tuple[float, ...]:
@@ -93,11 +90,11 @@ def _retry_backoff_schedule() -> tuple[float, ...]:
     return tuple(float(s) for s in sched)
 
 
-def fetch_with_retry(
+def fetch_with_retry[T](
     fetch: Callable[[], T],
     *,
     label: str,
-    max_attempts: Optional[int] = None,
+    max_attempts: int | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> T:
     """Call ``fetch()`` with bounded retry + backoff.
@@ -139,7 +136,7 @@ def fetch_with_retry(
     max_attempts = max(1, int(max_attempts))
     backoff = _retry_backoff_schedule()
 
-    last_exc: Optional[BaseException] = None
+    last_exc: BaseException | None = None
     for attempt in range(1, max_attempts + 1):
         try:
             return fetch()

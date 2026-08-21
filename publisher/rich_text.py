@@ -39,10 +39,8 @@ made.
 from __future__ import annotations
 
 import re
-from typing import List, Tuple
 
 from atproto import models
-
 
 # Hashtag body character class.
 #
@@ -72,7 +70,7 @@ _HASHTAG_RE = re.compile(
 )
 
 
-def _find_hashtag_spans(text: str) -> List[Tuple[int, int, str]]:
+def _find_hashtag_spans(text: str) -> list[tuple[int, int, str]]:
     """
     Return ``(byte_start, byte_end, tag_value)`` triples for every hashtag
     in ``text``.
@@ -86,7 +84,7 @@ def _find_hashtag_spans(text: str) -> List[Tuple[int, int, str]]:
     tests can pin the byte-offset behaviour directly without going
     through the atproto model construction.
     """
-    spans: List[Tuple[int, int, str]] = []
+    spans: list[tuple[int, int, str]] = []
     # Cumulative UTF-8 byte length of every code point we have walked
     # past. We do not use ``len(text.encode("utf-8"))[:start]`` per match
     # because that re-encodes from the start on every iteration — O(n^2)
@@ -107,8 +105,8 @@ def _find_hashtag_spans(text: str) -> List[Tuple[int, int, str]]:
 
 def build_post_payload(
     text: str,
-    langs: List[str] | None = None,
-) -> Tuple[str, List[models.AppBskyRichtextFacet.Main]]:
+    langs: list[str] | None = None,
+) -> tuple[str, list[models.AppBskyRichtextFacet.Main]]:
     """
     Build the rich-text payload for a Bluesky post.
 
@@ -129,7 +127,7 @@ def build_post_payload(
             f"build_post_payload: text must be str, got {type(text).__name__}"
         )
 
-    facets: List[models.AppBskyRichtextFacet.Main] = []
+    facets: list[models.AppBskyRichtextFacet.Main] = []
     for byte_start, byte_end, tag_value in _find_hashtag_spans(text):
         facets.append(
             models.AppBskyRichtextFacet.Main(
@@ -152,7 +150,7 @@ def build_post_payload(
 
 def build_post_record(
     text: str,
-    langs: List[str] | None = None,
+    langs: list[str] | None = None,
     created_at: str | None = None,
 ) -> models.AppBskyFeedPost.Record:
     """

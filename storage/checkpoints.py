@@ -19,7 +19,6 @@ the only local deduplication.
 
 import json
 import sys
-from typing import Optional
 
 import config
 
@@ -50,7 +49,7 @@ def _db():
     return importlib.import_module("storage.db")
 
 
-def _decode_cursor_dict(raw: Optional[str]) -> dict:
+def _decode_cursor_dict(raw: str | None) -> dict:
     """Decode a legacy cursor JSON payload permissively.
 
     Wikiru retains its historical compatibility behavior. The three

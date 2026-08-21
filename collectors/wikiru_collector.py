@@ -6,8 +6,7 @@ and leaves every redemption-code decision to ``LLMFineFilter``.
 
 import hashlib
 import logging
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import UTC, datetime
 
 import requests
 
@@ -85,7 +84,7 @@ def _build_synthetic_post(
         "id": f"wikiru_jp_{text_sha[:12]}",
         "text": text,
         "content_sha256": text_sha,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "has_image": False,
         "is_retweet": False,
         "url": page_url,
@@ -175,8 +174,8 @@ class WikiruCollector:
             return html_to_readable_text(self._fetch_html()), "wikiru_jp_direct_text"
 
     def fetch_recent_posts(
-        self, checkpoint: Optional[dict] = None
-    ) -> tuple[list[dict], Optional[dict]]:
+        self, checkpoint: dict | None = None
+    ) -> tuple[list[dict], dict | None]:
         """Emit the full page whenever its raw HTML changes.
 
         Collection performs transport validation and raw change detection only.

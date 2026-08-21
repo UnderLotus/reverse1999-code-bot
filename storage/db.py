@@ -6,23 +6,22 @@ All write operations are idempotent (INSERT OR IGNORE / ON CONFLICT).
 """
 
 from __future__ import annotations
+
 import json
 import logging
+import os
 import re
 import sqlite3
-import os
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import UTC, datetime, timedelta
 
 import config
-
 
 logger = logging.getLogger(__name__)
 
 
 def _now() -> datetime:
     """Return current UTC datetime. Replace with a frozen mock in tests."""
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _conn_path() -> str:
@@ -67,7 +66,7 @@ def init_db():
         with a "duplicate column" message; we treat that as success.
     """
     schema_path = os.path.join(os.path.dirname(__file__), "schema.sql")
-    with open(schema_path, "r", encoding="utf-8") as f:
+    with open(schema_path, encoding="utf-8") as f:
         ddl = f.read()
     conn = get_connection()
     conn.executescript(ddl)
@@ -591,12 +590,6 @@ def _reconcile_legacy_case_collisions_and_rebuild_index(
         )
         # Record each loser as durable provenance.
         for loser in losers:
-            try:
-                authority_rank = _authority_rank_for_post(
-                    conn, loser["post_id"],
-                )
-            except Exception:  # pragma: no cover — defensive
-                authority_rank = 999
             # Translate rank → authority label so the provenance row is
             # human-readable in audit queries.
             try:
@@ -703,12 +696,13 @@ def _reconcile_legacy_case_collisions_and_rebuild_index(
                             rank_for_authority as _rank_for_authority,
                         )
                     except Exception:  # pragma: no cover — defensive
-                        _rank_for_authority = lambda a: (
-                            1 if a == "official" else
-                            2 if a == "public_wiki" else
-                            3 if a == "attributable_guide" else
-                            4 if a == "bahamut" else 999
-                        )
+                        def _rank_for_authority(a):
+                            return (
+                                1 if a == "official" else
+                                2 if a == "public_wiki" else
+                                3 if a == "attributable_guide" else
+                                4 if a == "bahamut" else 999
+                            )
                     existing_rank = _rank_for_authority(existing_authority)
                     # If equal, keep the existing row's authority
                     # (deterministic no-op); otherwise pick the
@@ -858,12 +852,13 @@ def _reconcile_legacy_case_collisions_and_rebuild_index(
                             rank_for_authority as _rank_for_authority,
                         )
                     except Exception:  # pragma: no cover — defensive
-                        _rank_for_authority = lambda a: (
-                            1 if a == "official" else
-                            2 if a == "public_wiki" else
-                            3 if a == "attributable_guide" else
-                            4 if a == "bahamut" else 999
-                        )
+                        def _rank_for_authority(a):
+                            return (
+                                1 if a == "official" else
+                                2 if a == "public_wiki" else
+                                3 if a == "attributable_guide" else
+                                4 if a == "bahamut" else 999
+                            )
                     existing_rank = _rank_for_authority(
                         existing_row["source_authority"],
                     )
@@ -1162,7 +1157,7 @@ _HINT_UNKNOWN = frozenset({"-", "", "unknown", "none"})
 _LAST1_URL_RE = re.compile(r"[?&]last=1(?:&|$)")
 
 
-def is_bahamut_last1_url(url: Optional[str]) -> bool:
+def is_bahamut_last1_url(url: str | None) -> bool:
     """True iff ``url`` is a Bahamut thread fetch with the legacy ``&last=1`` tail-page param.
 
     Returns False for None, empty, or any URL that does not match the
@@ -1196,7 +1191,7 @@ def _parse_single_date_token(token: str) -> datetime | None:
         try:
             return datetime(
                 int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                23, 59, 59, tzinfo=timezone.utc,
+                23, 59, 59, tzinfo=UTC,
             )
         except ValueError:
             return None
@@ -1206,7 +1201,7 @@ def _parse_single_date_token(token: str) -> datetime | None:
         try:
             return datetime(
                 int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                23, 59, 59, tzinfo=timezone.utc,
+                23, 59, 59, tzinfo=UTC,
             )
         except ValueError:
             return None
@@ -1217,7 +1212,7 @@ def _parse_single_date_token(token: str) -> datetime | None:
         try:
             return datetime(
                 now.year, int(m.group(1)), int(m.group(2)),
-                23, 59, 59, tzinfo=timezone.utc,
+                23, 59, 59, tzinfo=UTC,
             )
         except ValueError:
             return None
@@ -1341,7 +1336,7 @@ def parse_expiry_hint(hint: str) -> str | None:
     if m:
         year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
         try:
-            dt = datetime(int(year), int(month), int(day), 23, 59, 59, tzinfo=timezone.utc)
+            dt = datetime(int(year), int(month), int(day), 23, 59, 59, tzinfo=UTC)
         except ValueError:
             return None
         # Past dates: return the actual past timestamp (not None) so the
@@ -1356,7 +1351,7 @@ def parse_expiry_hint(hint: str) -> str | None:
     if m:
         year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
         try:
-            dt = datetime(int(year), int(month), int(day), 23, 59, 59, tzinfo=timezone.utc)
+            dt = datetime(int(year), int(month), int(day), 23, 59, 59, tzinfo=UTC)
         except ValueError:
             return None
         # See YYYY-MM-DD branch above for the rationale.
@@ -1372,7 +1367,7 @@ def parse_expiry_hint(hint: str) -> str | None:
         month, day = int(m.group(1)), int(m.group(2))
         now = _now()
         try:
-            dt = datetime(now.year, month, day, 23, 59, 59, tzinfo=timezone.utc)
+            dt = datetime(now.year, month, day, 23, 59, 59, tzinfo=UTC)
         except ValueError:
             # Invalid calendar date (e.g. 2/30). Treat as unparseable.
             return None
@@ -2101,11 +2096,11 @@ def upsert_checkpoint(
     account: str,
     server: str,
     cursor_type: str,
-    cursor_value: Optional[str] = None,
-    cursor_json: Optional[str] = None,
-    last_seen_post_id: Optional[str] = None,
-    last_seen_created_at: Optional[str] = None,
-    last_seen_text_snippet: Optional[str] = None,
+    cursor_value: str | None = None,
+    cursor_json: str | None = None,
+    last_seen_post_id: str | None = None,
+    last_seen_created_at: str | None = None,
+    last_seen_text_snippet: str | None = None,
 ):
     """Insert or update a pipeline checkpoint."""
     conn = get_connection()
@@ -2141,8 +2136,8 @@ def finish_pipeline_run(
     run_id: int,
     status: str,
     metrics: dict,
-    error: Optional[str] = None,
-    source_unavailable: Optional[str] = None,
+    error: str | None = None,
+    source_unavailable: str | None = None,
 ):
     """Mark a pipeline run as finished with final status and metrics."""
     conn = get_connection()
@@ -2189,8 +2184,8 @@ def upsert_raw_post(
     created_at: str,
     is_retweet: bool = False,
     has_image: bool = False,
-    url: Optional[str] = None,
-    raw_json: Optional[str] = None,
+    url: str | None = None,
+    raw_json: str | None = None,
 ) -> dict:
     """Insert a raw post; return {'inserted': bool, 'duplicate': bool}.
 
@@ -2209,7 +2204,6 @@ def upsert_raw_post(
     a raise here would crash the pipeline if a future developer wrote
     code that exercised the new code path against a stale fixture.
     """
-    rejected = False
     if is_bahamut_last1_url(url):
         # Logged at WARNING so a regression in a future refactor surfaces
         # in the operator's logs but does not crash the pipeline.
@@ -2248,11 +2242,11 @@ def upsert_raw_post(
 def upsert_llm_extraction_attempt(
     post_id: str,
     batch_index: int,
-    prompt_excerpt: Optional[str] = None,
-    response_json: Optional[str] = None,
+    prompt_excerpt: str | None = None,
+    response_json: str | None = None,
     success: bool = False,
-    error_message: Optional[str] = None,
-    tokens_used: Optional[int] = None,
+    error_message: str | None = None,
+    tokens_used: int | None = None,
 ):
     """Record an LLM extraction attempt."""
     conn = get_connection()
@@ -2383,7 +2377,7 @@ def get_llm_post_completions(post_ids: list[str] | None = None) -> set[str]:
 def cleanup_raw_data(now: datetime = None) -> dict:
     """Delete expired raw_json and old LLM attempt payloads. Returns stats."""
     if now is None:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
     # SQLite datetime() doesn't understand timezone-aware ISO strings;
     # strip tzinfo and compute cutoff in Python to avoid SQLite string concat
     # issues with full ISO timestamps.

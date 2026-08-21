@@ -30,11 +30,9 @@ these directly to ``db.insert_extracted_code`` after attaching a
 from __future__ import annotations
 
 import re
-from datetime import datetime
-from typing import Optional
+from datetime import date
 
-from collectors.source_authority import BAHAMUT, SOURCE_AUTHORITY_RANK, rank_for_authority
-
+from collectors.source_authority import rank_for_authority
 
 # ── Canonical identity normalization (t_a212d9d6 Fix #3) ─────────────────
 # R1999 redeem codes are documented as uppercase ASCII, but live posts
@@ -161,7 +159,8 @@ def _is_usable_expiry(value: str) -> bool:
         # Final guard: the date must be a real calendar date.
         try:
             m = _PARSEABLE_DATE_RE.match(value)
-            datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            # Calendar-day validation only — no time-of-day, no timezone.
+            date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
             return True
         except ValueError:
             return False
@@ -171,7 +170,7 @@ def _is_usable_expiry(value: str) -> bool:
 # ── Single-bucket winner picker ────────────────────────────────────────────
 
 
-def choose_best_observation(rows: list[dict]) -> Optional[dict]:
+def choose_best_observation(rows: list[dict]) -> dict | None:
     """Return the winning row from a list of observations of the
     same ``(code, server)`` bucket.
 

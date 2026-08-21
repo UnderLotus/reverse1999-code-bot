@@ -17,7 +17,6 @@ of relying on defaults.
 import os
 from typing import cast
 
-
 # ── Fail-fast helpers ─────────────────────────────────────────────────────────
 
 

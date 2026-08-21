@@ -89,6 +89,9 @@ def fetch_jina_markdown(
             encoding = getattr(response, "encoding", None) or "utf-8"
             return _validate_markdown(body.decode(encoding, errors="replace"), source_url)
         finally:
+            # Close response and session on every exit path — success,
+            # non-200, timeout, malformed stream, oversize. Do this
+            # BEFORE returning so the caller never sees an open socket.
             if response is not None:
                 try:
                     response.close()

@@ -5,9 +5,8 @@ Posts from every configured collector are passed straight to the LLM. The
 score remains stored for observability only; it is not a correctness gate.
 """
 
-from filters.signals import evaluate_all_signals
 import config
-
+from filters.signals import evaluate_all_signals
 
 _LLM_DIRECT_PLATFORMS = frozenset({
     "twitter",

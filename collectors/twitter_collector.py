@@ -11,8 +11,6 @@ import logging
 import re
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
-from typing import Optional
 
 import requests
 
@@ -112,12 +110,6 @@ def _parse_nitter_rss(xml_text: str, account: str, server: str) -> list[dict]:
         created_at = ""
         if pub_elem is not None and pub_elem.text:
             created_at = pub_elem.text.strip()
-
-        # author / dc:creator
-        author = account
-        dc_creator = item.find("{http://purl.org/dc/elements/1.1/}creator")
-        if dc_creator is not None and dc_creator.text:
-            author = dc_creator.text.strip()
 
         # P2-A (audit F5): bounded raw-payload observability. The full
         # RSS item / HTML is NOT persisted to the DB; we only keep a

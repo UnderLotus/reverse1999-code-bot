@@ -13,17 +13,18 @@ from __future__ import annotations
 
 import logging
 import time
+
 from atproto import Client
 from atproto.exceptions import AtProtocolError
 
 import config
-from storage import db
 
 # t_2909a5a6: shared rich-text builder. Every live send path in this
 # module routes through ``build_post_payload`` so the regex / offset /
 # facet-construction logic lives in exactly one place. See
 # ``publisher.rich_text`` for the construction contract.
 from publisher.rich_text import build_post_payload
+from storage import db
 
 logger = logging.getLogger(__name__)
 

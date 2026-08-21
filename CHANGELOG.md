@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+## v1.5.1 — 2026-08-21
+
+### English
+
+#### Changed
+
+- Modernized type annotations to PEP 604 / 585 / 695 syntax (`X | None`, builtin generics, inline type parameters) and sorted imports across the codebase. No runtime behavior change.
+- Added a repo-local Ruff configuration (`ruff.toml`, main-only) and cleared all core lint findings in runtime and tests.
+
+#### Fixed
+
+- `run_cycle()` no longer swallows `KeyboardInterrupt` / `SystemExit` raised mid-cycle: the fail-closed return moved out of the `finally` block via an internal control-flow exception. Pipeline run finalization and raw-data cleanup still execute on every exit path.
+- Bahamut title-date resolution and expiry validation now use plain calendar `date` values instead of naive datetimes; stored timestamps are unchanged.
+- Interrupted cycles (`KeyboardInterrupt` / `SystemExit`) now finalize `pipeline_runs` as failed with the interrupt type recorded; the exception still propagates to the caller.
+
+#### Upgrade notes
+
+- Python 3.12+ is now required (PEP 695 generics in the retry helper). The published Docker image already runs `python:3.12-slim`; no other upgrade step is needed.
+
+### 繁體中文
+
+#### 變更
+
+- 型別標註全面現代化（PEP 604 / 585 / 695：`X | None`、內建泛型、行內型別參數），並整理全專案 import 排序。無執行行為變化。
+- 新增 repo-local Ruff 設定（`ruff.toml`，僅存在 main），並清空 runtime 與 tests 的全部核心 lint findings。
+
+#### 修正
+
+- `run_cycle()` 不再吞掉 cycle 中途的 `KeyboardInterrupt` / `SystemExit`：fail-closed 回傳移出 `finally` 區塊（改以內部控制流例外承載）。所有離開路徑仍會完成 pipeline_runs 收尾與 raw data 清理。
+- 巴哈姆特標題日期解析與到期日驗證改用純日曆 `date`，不再建構 naive datetime；既有時間戳語意不變。
+- 中斷的 cycle（`KeyboardInterrupt`／`SystemExit`）現在會將 `pipeline_runs` 收尾為 failed 並記錄中斷類型；例外仍會向外傳播。
+
+#### 升級注意
+
+- 現在需要 Python 3.12+（retry helper 使用 PEP 695 泛型）。公開 Docker image 已運行 `python:3.12-slim`；無其他升級步驟。
+
 ## v1.5.0 — 2026-08-21
 
 ### English

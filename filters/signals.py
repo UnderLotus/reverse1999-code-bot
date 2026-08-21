@@ -8,7 +8,6 @@ Multi-language keyword banks, code pattern extractors, and structural signals.
 
 import re
 
-
 # ── Keyword banks ────────────────────────────────────────────────────────────
 
 # Positive keywords (code signals) — multilingual
@@ -160,10 +159,10 @@ def signal_s1_keywords(text: str) -> tuple:
             if kw == "giveaway":
                 if _giveaway_is_positive(text_lower):
                     score += 1
-                    matched.append(f"keyword_EN:giveaway_positive")
+                    matched.append("keyword_EN:giveaway_positive")
                 else:
                     score -= 2
-                    matched.append(f"keyword_EN:giveaway_negative")
+                    matched.append("keyword_EN:giveaway_negative")
             else:
                 score -= 2
                 matched.append(f"keyword_EN:{kw}_negative")
