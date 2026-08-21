@@ -28,14 +28,6 @@ from collectors.fandom_collector import FandomCollector
 # wrapper 接入 run_cycle。失敗時僅單獨記
 # `pockettactics_source_unavailable`，不升級 server-level health fail。
 from collectors.pockettactics_collector import PocketTacticsCollector
-# t_e99d6284: Facebook TW post 的 deterministic 解析器（補給福利 /
-# 兌換截止期限 anchor）。原本只有 LLM-fallback 一條路，現在官方 Facebook
-# 走 parser-primary 路徑：anchor 完整 → 直接 emit，缺 expiry →
-# 標 llm_required → 仍走 LLM 一條 round-trip 補完。
-from collectors.facebook_parser import parse_facebook_post, to_extraction_results as facebook_to_extraction_results
-# t_e99d6284: Pocket Tactics 對應的 deterministic 解析器（活躍列表 +
-# article:modified_time freshness evidence）。
-from collectors import pockettactics_parser
 # t_e99d6284: same-cycle reconciliation layer. 在 DB 寫入前，把
 # ``(code, server)`` bucket 內多源觀察合併成單一 canonical row，
 # 權威來源優先（official > public wiki > attributable guide >
@@ -55,12 +47,6 @@ from pipeline.publishing import build_publish_plan
 # Checkpoint serialization lives in the storage layer (move-first
 # refactor): CodeBot only decides WHEN to load/save, not HOW.
 from storage import checkpoints
-# t_80117418: 兩條補充來源的 deterministic parser — primary 抽取
-# 路徑。wikiru_jp / fandom_gl 平台先走 parser，0 row 才丟 LLM
-# fallback（Fandom 過期碼用 `include_expired=False` 在 extraction
-# boundary 過濾掉，不進 extracted_codes / publish queue）。
-from collectors import wikiru_parser, fandom_parser
-from collectors.parser_quality import assess_parser_completeness
 from filters.coarse_filter import coarse_filter
 from llm.fine_filter import LLMFineFilter
 from publisher.formatter import (
@@ -294,9 +280,14 @@ def _summarize_bahamut_checkpoint(update: dict) -> str:
     and grows without bound, so the log surface is restricted to operational
     identity and counts.
     """
+    has_semantic_sha = bool(update.get("last_seen_code_payload_sha256"))
     semantic_sha = str(
-        update.get("last_seen_code_payload_sha256") or "unknown"
+        update.get("last_seen_code_payload_sha256")
+        or update.get("last_seen_text_sha256")
+        or "unknown"
     )[:12]
+    sha_label = "semantic_sha" if has_semantic_sha else "sha"
+    transport = str(update.get("last_completed_transport") or update.get("transport") or "unknown")
     baseline = update.get("baseline_identity")
     raw_rows = baseline.get("rows", []) if isinstance(baseline, dict) else []
     rows = raw_rows if isinstance(raw_rows, list) else []
@@ -319,7 +310,7 @@ def _summarize_bahamut_checkpoint(update: dict) -> str:
     fetched_at = str(update.get("fetched_at") or "unknown")[:40]
     http_status = str(update.get("http_status") or "unknown")[:12]
     return (
-        f"semantic_sha={semantic_sha} baseline_rows={len(rows)} "
+        f"transport={transport} {sha_label}={semantic_sha} baseline_rows={len(rows)} "
         f"(TW={counts['TW']} JP={counts['JP']} GL={counts['GL']}) "
         f"server_dates={dates_summary} http_status={http_status} "
         f"fetched_at={fetched_at}"
@@ -591,25 +582,6 @@ def _build_bounded_raw_json(post: dict) -> str | None:
     bypasses the collectors), returns ``None`` so the storage layer
     leaves ``raw_json`` NULL.
 
-    t_0d202474: Wikiru JP / Fandom GL 兩條補充來源的 deterministic
-    parser 需要 collector hint（``_wikiru_parser_rows`` /
-    ``_fandom_active_rows`` / ``_fandom_expired_rows``）才能在
-    ``assess_parser_completeness`` 守住 completeness guard。  Fresh
-    Step 5 直接拿 collector 的 post dict 即可，但 resume Layer 2
-    從 ``raw_posts`` 讀回時 hint 會丟失——因為這三個 field 是 collector
-    內部的 transient state，不會被寫進 raw_posts row。
-
-    為解掉這個 resume path 的 REASON_NO_HINT 退化，這個 helper 會把
-    hint 一併 persist 到 ``raw_json``：
-
-      * ``wikiru_jp`` → ``wikiru_parser_rows`` (int)
-      * ``fandom_gl`` → ``fandom_active_rows`` / ``fandom_expired_rows``
-        (int each)
-
-    hint 只佔 ~30 bytes 不影響 ``raw_json`` 的 size invariant
-    （< 8 KB per row）。  resume Layer 2 的 ``_restore_parser_hint``
-    會從 raw_json 解回來再喂給 ``assess_parser_completeness``。
-
     Stability: the JSON shape is pinned by the regression test in
     ``tests/test_p2a_raw_payload_observability.py``; new keys must be
     added at the END of the dict to keep that test's assertions stable.
@@ -631,282 +603,7 @@ def _build_bounded_raw_json(post: dict) -> str | None:
         # Recorded so the test can verify the cap without hard-coding
         # config.RAW_PAYLOAD_EXCERPT_MAX_CHARS into multiple places.
         bounded["excerpt_bytes"] = len(excerpt.encode("utf-8"))
-    # t_0d202474: persist Wikiru / Fandom parser hints so resume Layer 2
-    # can reconstruct the completeness guard's collector_hint dict.
-    # Kept at the END of the dict to preserve P2-A test stability.
-    platform = (post.get("platform") or "").lower()
-    if platform == "wikiru_jp":
-        wikiru_rows = post.get("_wikiru_parser_rows")
-        if wikiru_rows is not None:
-            bounded["wikiru_parser_rows"] = int(wikiru_rows)
-    elif platform == "fandom_gl":
-        active_rows = post.get("_fandom_active_rows")
-        expired_rows = post.get("_fandom_expired_rows")
-        if active_rows is not None:
-            bounded["fandom_active_rows"] = int(active_rows)
-        if expired_rows is not None:
-            bounded["fandom_expired_rows"] = int(expired_rows)
-    elif platform == "pockettactics_gl":
-        # t_8c82b997 round-5: persist Pocket Tactics parser hint so
-        # resume Layer 2's ``assess_parser_completeness`` call sees
-        # the collector-asserted parser-row count. Without this
-        # the resume path always degrades to REASON_NO_HINT (the
-        # legacy short-circuit), which silently bypasses the drift
-        # detector.
-        pt_rows = post.get("_pockettactics_parser_rows")
-        if pt_rows is not None:
-            bounded["pockettactics_parser_rows"] = int(pt_rows)
-        pt_modified = post.get("_pockettactics_article_modified_time")
-        if pt_modified is not None:
-            bounded["pockettactics_article_modified_time"] = pt_modified
     return _json.dumps(bounded, ensure_ascii=False)
-
-
-def _restore_parser_hint(post: dict) -> dict:
-    """Restore Wikiru / Fandom parser hint fields onto a post dict read
-    from ``raw_posts``.
-
-    t_0d202474: collector hint（``_wikiru_parser_rows`` /
-    ``_fandom_active_rows`` / ``_fandom_expired_rows``）是 collector
-    內部 transient state，不會被 ``db.upsert_raw_post`` 寫進 row。
-    為了在 resume Layer 2 餵給 ``assess_parser_completeness``，
-    我們把 hint persist 到 ``raw_json``；這個 helper 在 resume 端
-    從 ``raw_json`` 解回 hint，overlay 回 post dict。
-
-    永遠 in-place 修改 post（dict 通常已經在 resume Layer 2 持有
-    reference），同時 return post 方便 caller chaining。
-
-    hint 不存在時（legacy post / 沒有 P2-A 欄位）不寫任何 hint
-    key，``assess_parser_completeness`` 自然走 REASON_NO_HINT
-    short-circuit（既有契約）。
-    """
-    raw_json = post.get("raw_json")
-    if not raw_json:
-        return post
-    try:
-        import json as _json
-        bounded = _json.loads(raw_json)
-    except (TypeError, ValueError):
-        return post
-    if not isinstance(bounded, dict):
-        return post
-    # Restore collector hint fields using the SAME keys the collector
-    # attaches to fresh posts (underscore-prefixed).  This keeps the
-    # downstream ``assess_parser_completeness(...)`` call shape
-    # identical to fresh Step 5.
-    if "wikiru_parser_rows" in bounded:
-        post["_wikiru_parser_rows"] = bounded["wikiru_parser_rows"]
-    if "fandom_active_rows" in bounded:
-        post["_fandom_active_rows"] = bounded["fandom_active_rows"]
-    if "fandom_expired_rows" in bounded:
-        post["_fandom_expired_rows"] = bounded["fandom_expired_rows"]
-    # t_8c82b997 round-5: restore Pocket Tactics hint so resume
-    # Layer 2's ``assess_parser_completeness`` call sees the
-    # collector-asserted parser-row count. Without this restore
-    # the resume path always degrades to REASON_NO_HINT (the
-    # legacy short-circuit), which silently bypasses the drift
-    # detector — a real wiki-structure divergence would never
-    # be caught on resume.
-    if "pockettactics_parser_rows" in bounded:
-        post["_pockettactics_parser_rows"] = bounded[
-            "pockettactics_parser_rows"
-        ]
-    if "pockettactics_article_modified_time" in bounded:
-        post["_pockettactics_article_modified_time"] = bounded[
-            "pockettactics_article_modified_time"
-        ]
-    return post
-
-
-# ── t_3800999d: single source of parser-primary dispatch policy ──────────
-# ``main.py`` fresh Step 5 and resume Layer 2 used to carry two parallel
-# copies of the platform dispatch decision tree (Wikiru / Fandom /
-# Pocket Tactics / Facebook / other).  Both copies derived from
-# ``assess_parser_completeness`` for the wiki-class platforms and from
-# ``llm_required`` per row for Facebook, and both concluded by calling
-# ``db.mark_parser_handled`` + bumping the same metric.  The two trees
-# drifted at the Fandom branch (the resume copy multiplies over a
-# raw_json hint-restore step) and at the metric counter (the resume
-# copy never bumped the partial-extractions counter for Facebook).
-#
-# This helper collapses them into one named function.  Both call sites
-# invoke it; the caller keeps the side effects (log line, metric
-# increment, ``mark_parser_handled``), so the helper can stay pure
-# (no DB I/O, no metrics dict writes, no logger calls) and remain
-# trivially testable.
-
-
-def dispatch_parser_primary(post: dict) -> dict:
-    """Decide one post's parser-primary path.
-
-    Args:
-        post: The post dict.  Both fresh Step 5 and resume Layer 2
-            pass the SAME dict shape (collector hint fields live
-            inline on fresh posts; the resume path restores them
-            via ``_restore_parser_hint`` so the helper sees only
-            the populated fields it cares about).
-
-    Returns:
-        A dict with the following keys:
-
-        * ``parser_extractions``: ``list[dict]`` — non-empty only
-          when the parser is healthy and the post short-circuits
-          LLM.  Caller appends these to ``parser_extractions``.
-        * ``to_llm``: ``bool`` — True iff the post must also be
-          pushed to ``llm_candidates``.  When the parser is
-          complete, ``to_llm`` is False; when the parser is empty
-          / incomplete / partial, ``to_llm`` is True.
-        * ``marker_parsername``: ``str | None`` — the label argument
-          for ``db.mark_parser_handled(post_id, marker_parsername)``
-          when the post is fully handled by the parser.  None when
-          the post routes to LLM (fallback) and must NOT be marked.
-        * ``incomplete_reason``: ``str | None`` — the
-          ``assess_parser_completeness`` reason when the parser
-          is incomplete / divergent.  Used by the caller to log
-          a diagnostic line and bump the
-          ``parser_quality_incomplete`` metric.  None when the
-          call is healthy / legacy-no-hint / an unknown platform.
-        * ``partial_row_count``: ``int`` — for Facebook partial
-          rows (anchor present but expiry missing), the number of
-          parser rows to credit against the
-          ``parser_partial_extractions`` metric.  Always 0 for
-          non-Facebook platforms.
-
-    Behavior, per platform:
-
-    * ``wikiru_jp`` / ``fandom_gl`` / ``pockettactics_gl``:
-      run the deterministic parser, call
-      ``assess_parser_completeness(...)`` (which already handles
-      resume-style no-hint posts via ``REASON_NO_HINT`` /
-      ``REASON_FANDOM_ALL_EXPIRED_LEGITIMATE``).  Complete ⇒
-      short-circuit + mark_parser_handled.  Incomplete ⇒
-      no marker, push to LLM with the reason.
-    * ``facebook``: anchor scan.  Every row has ``llm_required==
-      False`` ⇒ short-circuit + mark_parser_handled.  Some rows
-      have ``llm_required==True`` ⇒ push to LLM with the partial
-      row count so the caller can bump the metric.  No anchor
-      ⇒ push to LLM, no metric.
-    * Anything else: push to LLM, no marker, no metric.
-    """
-    platform = (post.get("platform") or "").lower()
-    source_url = post.get("url", "") or ""
-    body = post.get("text", "") or ""
-
-    empty_outcome = {
-        "parser_extractions": [],
-        "to_llm": True,
-        "marker_parsername": None,
-        "incomplete_reason": None,
-        "partial_row_count": 0,
-    }
-
-    if platform == "wikiru_jp":
-        rows = wikiru_parser.parse_wikiru_page(body, source_url=source_url)
-        quality = assess_parser_completeness(
-            platform="wikiru_jp",
-            rows=rows,
-            collector_hint=post,
-            source_url=source_url,
-        )
-        if quality.complete:
-            return {
-                "parser_extractions": wikiru_parser.to_extraction_results(
-                    rows, post,
-                ),
-                "to_llm": False,
-                "marker_parsername": "wikiru",
-                "incomplete_reason": None,
-                "partial_row_count": 0,
-            }
-        return {
-            "parser_extractions": [],
-            "to_llm": True,
-            "marker_parsername": None,
-            "incomplete_reason": quality.reason,
-            "partial_row_count": 0,
-        }
-
-    if platform == "fandom_gl":
-        rows = fandom_parser.parse_fandom_page(body, source_url=source_url)
-        quality = assess_parser_completeness(
-            platform="fandom_gl",
-            rows=rows,
-            collector_hint=post,
-            source_url=source_url,
-        )
-        if quality.complete:
-            return {
-                "parser_extractions": fandom_parser.to_extraction_results(
-                    rows, post, include_expired=False,
-                ),
-                "to_llm": False,
-                "marker_parsername": "fandom",
-                "incomplete_reason": None,
-                "partial_row_count": 0,
-            }
-        return {
-            "parser_extractions": [],
-            "to_llm": True,
-            "marker_parsername": None,
-            "incomplete_reason": quality.reason,
-            "partial_row_count": 0,
-        }
-
-    if platform == "pockettactics_gl":
-        rows = pockettactics_parser.parse_pockettactics_page(
-            body, source_url=source_url,
-        )
-        quality = assess_parser_completeness(
-            platform="pockettactics_gl",
-            rows=rows,
-            collector_hint=post,
-            source_url=source_url,
-        )
-        if quality.complete:
-            return {
-                "parser_extractions": (
-                    pockettactics_parser.to_extraction_results(rows, post)
-                ),
-                "to_llm": False,
-                "marker_parsername": "pockettactics",
-                "incomplete_reason": None,
-                "partial_row_count": 0,
-            }
-        return {
-            "parser_extractions": [],
-            "to_llm": True,
-            "marker_parsername": None,
-            "incomplete_reason": quality.reason,
-            "partial_row_count": 0,
-        }
-
-    if platform == "facebook":
-        rows = parse_facebook_post(body, source_url=source_url)
-        if rows and not any(r.get("llm_required") for r in rows):
-            return {
-                "parser_extractions": facebook_to_extraction_results(
-                    rows, post,
-                ),
-                "to_llm": False,
-                "marker_parsername": "facebook",
-                "incomplete_reason": None,
-                "partial_row_count": 0,
-            }
-        # Partial rows (some llm_required=True) or zero rows.
-        # Original behavior: push to LLM; partial rows bump
-        # ``parser_partial_extractions`` by len(rows).  Empty
-        # rows adds zero to the metric.
-        return {
-            "parser_extractions": [],
-            "to_llm": True,
-            "marker_parsername": None,
-            "incomplete_reason": None,
-            "partial_row_count": len(rows),
-        }
-
-    # Unknown platform → fall back to LLM.
-    return empty_outcome
-
 
 
 class CodeBot:
@@ -1029,14 +726,11 @@ class CodeBot:
         # This fixes the "5YRBRF9 / GACHAGAMING1999 mislabeled as New"
         # regression reported by Kal'tsit.
         bahamut_checkpoint = checkpoints.load_bahamut()
-        # ``checkpoints.load_bahamut`` returns the legacy raw-hash value via
-        # the ``last_seen_text_sha256`` alias. Cold-start suppression only
-        # applies when there is *no* checkpoint row at all (a fresh DB or
-        # wiped pipeline_checkpoints), not when a legacy row survives.
-        is_cold_start_bahamut: bool = (
-            bahamut_checkpoint is None
-            or not checkpoints.has_bahamut_semantic_checkpoint()
-        )
+        # Cold-start suppression applies only when there is no valid
+        # checkpoint row at all. Legacy raw checkpoints are evidence that
+        # this evergreen source was already observed; the obsolete semantic
+        # hash is not required and must not gate this decision.
+        is_cold_start_bahamut: bool = bahamut_checkpoint is None
         # t_7c3c24b1 B2: Wikiru JP / Fandom GL 兩條 wiki / promo page
         # 來源同樣是 in-place edit 的長青頁面，與 Bahamut 共用同一份
         # cold-start baseline suppression 機制。Checkpoints 由 Step 1
@@ -1072,9 +766,7 @@ class CodeBot:
             # omitted due to 300-grapheme overflow — Step 7 must exclude them.
             # t_2b0f061a: pass the cold-start flag so resume Layer 2 also
             # applies the baseline suppression gate for Bahamut posts.
-            # t_7c3c24b1 B2: also pass the Wikiru / Fandom cold-start
-            # flags so resume Layer 2 (parser-primary) applies the
-            # same baseline suppression gate to those two platforms.
+            # Apply the same source-specific cold-start suppression in resume.
             resume_failures, resume_deferred_ids = self._recover_incomplete_posts(
                 metrics,
                 is_cold_start_bahamut=is_cold_start_bahamut,
@@ -1229,12 +921,8 @@ class CodeBot:
             )
 
             if not all_posts:
-                logger.info("No new posts; cycle complete.")
-                # t_80117418: 5 條來源 checkpoint update 一併推進
-                # （即使都沒新 post，也要走 main_policy.decide_checkpoint_actions
-                # 5 條 tuple 流程）。Wikiru / Fandom 在
-                # update=None 預設下不會 save。
-                # t_e99d6284: 6 條來源 — 帶上 pockettactics_update。
+                # Update source health before describing the empty result: an
+                # outage is not evidence that no upstream posts exist.
                 self._update_checkpoints(
                     twitter_checkpoint_update,
                     facebook_checkpoint_update,
@@ -1243,6 +931,13 @@ class CodeBot:
                     fandom_update=fandom_checkpoint_update,
                     pockettactics_update=pockettactics_checkpoint_update,
                 )
+                if self._source_unavailable:
+                    logger.warning(
+                        "No posts collected; source degradation=%s; cycle complete.",
+                        ",".join(dict.fromkeys(self._source_unavailable)),
+                    )
+                else:
+                    logger.info("No new posts; cycle complete.")
                 return True
 
             # ── Step 3: Write to DB (upsert_raw_post returns inserted/duplicate) ─
@@ -1317,196 +1012,67 @@ class CodeBot:
                 len(candidates), len(posts_to_filter) - len(candidates),
             )
 
-            # ── Step 5: LLM fine filter ───────────────────────────────────────
-            # t_3800999d: parser-primary / completion-marker / partial-row
-            # dispatch is the SAME across fresh Step 5 and resume Layer 2;
-            # the decision tree lives in ``dispatch_parser_primary(post)``
-            # (defined above).  Both call sites apply the helper's outcome
-            # and the helper's contract keeps the existing side effects
-            # (DB marker, log, metric, parser_extractions / llm_candidates
-            # appends) semantically identical.
-            parser_extractions: list[dict] = []
-            llm_candidates: list[dict] = []
-            # t_cdaf93c5 B1: collect parser-handled marker INTENT in the
-            # dispatch loop rather than calling ``db.mark_parser_handled``
-            # immediately. The marker write belongs AFTER the canonical
-            # winner insert + provenance recording commit — a fault in
-            # either persistence step must NOT leave a post falsely
-            # marked complete (the audit's durable-before-complete
-            # contract). The intent tuple ``(post_id, parser_label)`` is
-            # flushed in the same AFTER-insert block where
-            # ``bahamut_parser_ids`` markers are written below.
-            parser_marker_intents: list[tuple[str, str]] = []
-            if candidates:
-                for post in candidates:
-                    out = dispatch_parser_primary(post)
-                    if out["parser_extractions"]:
-                        parser_extractions.extend(out["parser_extractions"])
-                    if out["partial_row_count"]:
-                        metrics["parser_partial_extractions"] = (
-                            metrics.get("parser_partial_extractions", 0)
-                            + out["partial_row_count"]
-                        )
-                    if out["to_llm"]:
-                        llm_candidates.append(post)
-                    if out["marker_parsername"]:
-                        parser_marker_intents.append(
-                            (post.get("id", ""), out["marker_parsername"]),
-                        )
-                    if out["incomplete_reason"]:
-                        logger.warning(
-                            "t_22a7356d W3 %s parser incomplete "
-                            "for post_id=%s reason=%s; falling back "
-                            "to LLM (no mark_parser_handled).",
-                            (post.get("platform") or "").lower(),
-                            post.get("id", ""), out["incomplete_reason"],
-                        )
-                        metrics["parser_quality_incomplete"] = (
-                            metrics.get("parser_quality_incomplete", 0) + 1
-                        )
-            if llm_candidates:
-                extracted = self.llm_filter.extract_codes(llm_candidates)
-            else:
-                # t_80117418: 全部 candidates 都由 parser 解掉時
-                # （例如本 cycle 只有 Wikiru / Fandom 兩個新 post
-                # 且 parser 全有 row），LLM 走「no candidates」路徑 —
-                # ``extract_codes([])`` 在 fine_filter 內會回空 list
-                # 且不計 batch。下方 metrics / log 仍記 0 batch
-                # 以反映「本週期 LLM 未運作」。
-                extracted = []
-            # t_80117418: all_extracted = parser_extractions + LLM
-            # extracted，順序為 deterministic 結果優先（per
-            # to_extraction_results 的 emit 順序：wikiru / fandom
-            # 在 LLM 結果之前，DB 不在乎順序）。後續 DB insert / log
-            # 都 iterate over ``all_extracted``。
-            all_extracted = parser_extractions + extracted
-            # 為了向後相容既有 tests / log 訊息，``extracted`` 仍保留
-            # 為 LLM-only list（不含 parser_extractions）。
-            #
-            # t_7ba66bcd: also surface deterministic parser counts
-            # separately so the cycle log no longer collapses the
-            # ``951 rows / 57 posts`` figure into a single ambiguous
-            # ``X/Y candidate(s)`` number. The previous line read:
-            #   "LLM extracted results for 951/57 candidates"
-            # which made the audit's "no `951/57 candidate(s)`
-            # ambiguity" requirement impossible to satisfy — a
-            # deterministic-parser pass emitting 951 rows is not an
-            # LLM extraction, and the log needs to say so explicitly.
-            # We snapshot parser-extracted row counts before the LLM
-            # block so the summary reads:
-            #   * parser_posts / parser_rows — deterministic per the
-            #     parser_extractions list (wikiru / fandom / pt / fb)
-            #   * llm_input_posts / llm_rows / llm_batches — LLM only
-            bahamut_parser_ids: set[str] = set()
-            direct_parser_rows = len(parser_extractions)
-            parser_post_ids = {
-                str(item.get("post_id", ""))
-                for item in parser_extractions
-                if item.get("post_id")
-            }
-            if llm_candidates:
-                metrics["llm_batches"] = getattr(self.llm_filter, "_batches_count", 0)
-                # t_f8b16b11 F2: surface batch failures so the cycle fails
-                # closed. main.py is the single point of truth for the
-                # run_cycle() return value; it has to read the LLM
-                # filter's per-call failure list and reflect it into
-                # error_msg. Without this, a cycle that lost every batch
-                # to network errors would still report "done" and
-                # silently drop the failed posts.
-                failed = getattr(self.llm_filter, "last_extraction_failures", []) or []
-                attempted = getattr(self.llm_filter, "last_batches_attempted", 0) or 0
-                succeeded = getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
-                # t_7ba66bcd: collect the Bahamut parser-handled IDs the
-                # LLM filter surfaced so we can record the completion
-                # marker AFTER the insert loop commits. Doing it
-                # inside ``extract_codes`` would write the marker
-                # before the canonical extracted_codes rows exist —
-                # a crash in between would silently drop the codes on
-                # the next cycle (the original production-run-120
-                # regression).
-                bahamut_parser_ids = set(
-                    getattr(self.llm_filter, "last_parser_handled_ids", set()) or set()
-                )
-                # P1-A: accumulate Step 5 LLM cycle stats. The resume
-                # contribution is already in cycle_llm_attempted/
-                # cycle_llm_succeeded (snapshot read above).
-                cycle_llm_attempted += attempted
-                cycle_llm_succeeded += succeeded
-                # t_7ba66bcd: metrics expose deterministic-parser
-                # counts separately so the next audit can verify the
-                # "no `951/57 candidate(s)` ambiguity" contract. A
-                # future metrics test asserts on these keys directly.
-                bahamut_parser_rows = int(getattr(
-                    self.llm_filter, "last_bahamut_parser_rows", 0,
-                ) or 0)
-                llm_input_posts = int(getattr(
-                    self.llm_filter,
-                    "last_llm_input_posts",
+            # ── Step 5: LLM extraction ─────────────────────────────────────────
+            # Every collected post reaches the source-specific LLM prompt.
+            # No deterministic code parser runs before the model.
+            llm_candidates = list(candidates)
+            extracted = (
+                self.llm_filter.extract_codes(llm_candidates)
+                if llm_candidates else []
+            )
+            all_extracted = list(extracted)
+
+            metrics["llm_batches"] = (
+                getattr(self.llm_filter, "_batches_count", 0)
+                if llm_candidates else 0
+            )
+            failed = (
+                getattr(self.llm_filter, "last_extraction_failures", []) or []
+                if llm_candidates else []
+            )
+            attempted = (
+                getattr(self.llm_filter, "last_batches_attempted", 0) or 0
+                if llm_candidates else 0
+            )
+            succeeded = (
+                getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
+                if llm_candidates else 0
+            )
+            llm_input_posts = (
+                int(getattr(
+                    self.llm_filter, "last_llm_input_posts",
                     len(llm_candidates),
                 ) or 0)
-                llm_result_rows = int(getattr(
-                    self.llm_filter,
-                    "last_llm_result_rows",
-                    len(extracted),
+                if llm_candidates else 0
+            )
+            llm_result_rows = (
+                int(getattr(
+                    self.llm_filter, "last_llm_result_rows", len(extracted),
                 ) or 0)
-                total_parser_rows = direct_parser_rows + bahamut_parser_rows
-                total_parser_posts = len(parser_post_ids | bahamut_parser_ids)
-
-                metrics["deterministic_parser_rows"] = total_parser_rows
-                metrics["deterministic_parser_posts"] = total_parser_posts
-                metrics["bahamut_deterministic_parser_rows"] = (
-                    bahamut_parser_rows
-                )
-                metrics["bahamut_deterministic_parser_posts"] = len(
-                    bahamut_parser_ids
-                )
-                metrics["llm_input_posts"] = llm_input_posts
-                metrics["llm_rows"] = llm_result_rows
-                logger.info(
-                    "Step 5 extraction: deterministic parser_rows=%d "
-                    "(direct_rows=%d, parser_posts=%d, "
-                    "bahamut_deterministic_posts=%d); LLM rows=%d "
-                    "for %d input posts (batches: %d/%d succeeded, "
-                    "%d failed)",
-                    total_parser_rows,
-                    direct_parser_rows,
-                    total_parser_posts,
-                    len(bahamut_parser_ids),
-                    llm_result_rows,
-                    llm_input_posts,
-                    succeeded,
-                    attempted,
-                    len(failed),
-                )
-                if failed:
-                    error_msg = _format_llm_batch_failure_error(
-                        error_msg, failed, attempted,
-                        prefix="llm_extraction_failed",
-                        logger=logger,
-                        metrics=metrics,
-                        source="Step 5",
-                    )
-            else:
-                # t_7ba66bcd: same separation for the no-LLM branch
-                # — the previous "0/0" framing hid the fact that the
-                # cycle was entirely parser-driven. The summary now
-                # explicitly distinguishes the deterministic counts.
-                metrics["deterministic_parser_rows"] = direct_parser_rows
-                metrics["deterministic_parser_posts"] = len(parser_post_ids)
-                metrics["llm_input_posts"] = 0
-                metrics["llm_rows"] = 0
-                logger.info(
-                    "Step 5 extraction: deterministic parser_rows=%d "
-                    "(parser_posts=%d, bahamut_deterministic_posts=0); "
-                    "no LLM candidates this cycle (all %d handled by "
-                    "deterministic parser).",
-                    direct_parser_rows, len(parser_post_ids), len(candidates),
+                if llm_candidates else 0
+            )
+            cycle_llm_attempted += attempted
+            cycle_llm_succeeded += succeeded
+            metrics["llm_input_posts"] = llm_input_posts
+            metrics["llm_rows"] = llm_result_rows
+            logger.info(
+                "Step 5 LLM extraction: rows=%d for %d input posts "
+                "(batches: %d/%d succeeded, %d failed)",
+                llm_result_rows, llm_input_posts,
+                succeeded, attempted, len(failed),
+            )
+            if failed:
+                error_msg = _format_llm_batch_failure_error(
+                    error_msg, failed, attempted,
+                    prefix="llm_extraction_failed",
+                    logger=logger,
+                    metrics=metrics,
+                    source="Step 5",
                 )
 
             # t_a212d9d6 Fix #1 + #2 + #4: shared extraction persistence.
             # The sequence (trusted post context, observation flattening,
-            # global reconciliation, canonical insert, loser provenance,
-            # parser-handled markers) lives in
+            # global reconciliation, canonical insert, loser provenance) lives in
             # ``pipeline.extraction_persistence.persist_extractions``.
             # Pre-compute cold-start suppression reason for each
             # post_id so the insert loop stays flat.
@@ -1528,21 +1094,15 @@ class CodeBot:
                 all_extracted,
                 fallback_raw_posts=list(all_posts),
                 cold_start_suppression=cold_start_suppression,
-                bahamut_parser_ids=bahamut_parser_ids,
-                parser_marker_intents=parser_marker_intents,
                 resume=False,
             )
 
             metrics["codes_inserted"] += persist_result.inserted
-            if persist_result.bahamut_markers_written:
-                metrics["bahamut_parser_markers_written"] = (
-                    persist_result.bahamut_markers_written
-                )
-            if persist_result.parser_markers_written:
-                metrics["parser_markers_written"] = (
-                    metrics.get("parser_markers_written", 0)
-                    + persist_result.parser_markers_written
-                )
+            # Durable completion is written only after persistence succeeds;
+            # diagnostic LLM attempts alone must never suppress resume.
+            db.mark_llm_post_completions(
+                getattr(self.llm_filter, "completed_post_ids", set())
+            )
 
             # ── Step 6: Expire old codes ──────────────────────────────────────
             db.mark_expired_codes()
@@ -1667,7 +1227,6 @@ class CodeBot:
                 # human can tell at a glance whether the empty queue
                 # is expected (everything published/expired) or
                 # suspicious (newly inserted codes missing from queue).
-                logger.info("No unpublished codes to publish.")
                 _log_publishable_queue_breakdown(unpublished, logger)
 
             # ── Step 8: Update checkpoints only after ALL collectors succeeded ──
@@ -2030,201 +1589,51 @@ class CodeBot:
                 if result["verdict"] == "passed":
                     metrics["posts_coarse_passed"] = metrics.get("posts_coarse_passed", 0) + 1
 
-        # Layer 2: coarse-passed → parser-primary extraction (t_9a37bfee)
-        # Mirror fresh Step 5: Wikiru / Fandom 平台先 deterministic
-        # parser，0 row 才 fallback LLM；其他平台維持既有 LLM 行為。
-        # Fandom expired rows 在 parser boundary (include_expired=False)
-        # 直接被過濾掉，不會進 extracted_codes、不會進 publish queue。
+        # Layer 2: every unprocessed post goes directly to the LLM.
         needing_llm = db.get_coarse_passed_unprocessed(limit=200)
         if needing_llm:
             logger.info(
-                "Resume: processing %d coarse-passed post(s) "
-                "(parser-primary dispatch, LLM fallback on parser 0 row)",
+                "Resume: sending %d unprocessed post(s) directly to LLM",
                 len(needing_llm),
             )
-            # t_9a37bfee: parser-primary dispatch mirrors the fresh
-            # Step 5 block above. In t_3800999d the dispatch has been
-            # collapsed into the single ``dispatch_parser_primary(post)``
-            # helper so both call sites share the same decision tree;
-            # the resume path only differs by first restoring the
-            # collector hint from ``raw_json`` (handled below) and by
-            # tracking the per-cycle metrics.
-            parser_extractions: list[dict] = []
-            llm_candidates: list[dict] = []
-            # t_cdaf93c5 B1: collect parser-handled marker INTENT in
-            # the dispatch loop rather than calling
-            # ``db.mark_parser_handled`` immediately. The marker write
-            # belongs AFTER the canonical winner insert + provenance
-            # recording commit — a fault in either persistence step
-            # must NOT leave a post falsely marked complete. The intent
-            # tuple ``(post_id, parser_label)`` is flushed in the same
-            # AFTER-insert block where ``resume_bahamut_parser_ids``
-            # markers are written further below.
-            resume_parser_marker_intents: list[tuple[str, str]] = []
-            for post in needing_llm:
-                # t_0d202474: resume Layer 2 從 ``raw_posts`` 讀回
-                # 的 post 沒有 collector hint（hint 是 collector transient
-                # state，不會被 ``db.upsert_raw_post`` 寫進 row）。  在
-                # 呼叫 ``assess_parser_completeness`` 之前先從
-                # ``raw_json`` 還原 Wikiru / Fandom hint，讓 resume
-                # 走同一份 hint-based completeness 判斷（與 fresh
-                # Step 5 等價）；hint 缺失時自然退到 REASON_NO_HINT
-                # legacy short-circuit（既有契約）。
-                _restore_parser_hint(post)
-                out = dispatch_parser_primary(post)
-                if out["parser_extractions"]:
-                    parser_extractions.extend(out["parser_extractions"])
-                if out["partial_row_count"]:
-                    metrics["parser_partial_extractions"] = (
-                        metrics.get("parser_partial_extractions", 0)
-                        + out["partial_row_count"]
-                    )
-                if out["to_llm"]:
-                    llm_candidates.append(post)
-                if out["marker_parsername"]:
-                    resume_parser_marker_intents.append(
-                        (post.get("id", ""), out["marker_parsername"]),
-                    )
-                if out["incomplete_reason"]:
-                    logger.warning(
-                        "t_22a7356d W3 resume %s parser incomplete "
-                        "for post_id=%s reason=%s; falling back to LLM "
-                        "(no mark_parser_handled).",
-                        (post.get("platform") or "").lower(),
-                        post.get("id", ""), out["incomplete_reason"],
-                    )
-                    metrics["parser_quality_incomplete"] = (
-                        metrics.get("parser_quality_incomplete", 0) + 1
-                    )
-            if llm_candidates:
-                extracted = self.llm_filter.extract_codes(llm_candidates)
-            else:
-                # Parser-only resume must not inherit per-call LLM state from
-                # a previous scheduler cycle. No extract_codes() call occurred,
-                # so every local LLM counter and failure list below is zero.
-                extracted = []
-            # t_9a37bfee: deterministic 結果先送進 DB，順序與
-            # fresh Step 5 一致（parser_extractions + LLM
-            # extracted）。後續 insert path iterate over這個
-            # combined list，行為對外等同 fresh Step 5。
-            all_extracted = parser_extractions + extracted
-            # t_7ba66bcd: capture Bahamut parser-handled post IDs from
-            # the LLM filter for the SAME reason fresh Step 5 captures
-            # them — the deterministic Bahamut parser inside
-            # ``extract_codes`` records handled posts in
-            # ``last_parser_handled_ids`` and the marker MUST be
-            # persisted AFTER the resume insert commits, otherwise the
-            # next cycle's resume query will reselect the post and
-            # re-parse it (the original production-run-120 regression).
-            resume_bahamut_parser_ids = (
-                set(
-                    getattr(
-                        self.llm_filter,
-                        "last_parser_handled_ids",
-                        set(),
-                    ) or set()
-                )
-                if llm_candidates else set()
-            )
-            resume_bahamut_parser_rows = (
-                int(getattr(
-                    self.llm_filter, "last_bahamut_parser_rows", 0,
-                ) or 0)
-                if llm_candidates else 0
-            )
-            resume_llm_input_posts = (
-                int(getattr(
-                    self.llm_filter,
-                    "last_llm_input_posts",
-                    len(llm_candidates),
-                ) or 0)
-                if llm_candidates else 0
-            )
-            resume_llm_result_rows = (
-                int(getattr(
-                    self.llm_filter,
-                    "last_llm_result_rows",
-                    len(extracted),
-                ) or 0)
-                if llm_candidates else 0
-            )
-            resume_direct_parser_rows = len(parser_extractions)
-            resume_direct_parser_post_ids = {
-                str(item.get("post_id", ""))
-                for item in parser_extractions
-                if item.get("post_id")
-            }
+            llm_candidates = list(needing_llm)
+            extracted = self.llm_filter.extract_codes(llm_candidates)
+            all_extracted = list(extracted)
+            resume_llm_input_posts = int(getattr(
+                self.llm_filter,
+                "last_llm_input_posts",
+                len(llm_candidates),
+            ) or 0)
+            resume_llm_result_rows = int(getattr(
+                self.llm_filter,
+                "last_llm_result_rows",
+                len(extracted),
+            ) or 0)
             metrics["llm_batches"] = metrics.get("llm_batches", 0) + (
                 getattr(self.llm_filter, "_batches_count", 0)
-                if llm_candidates else 0
             )
-            # t_f8b16b11 F2: same fail-closed signal as Step 5. The resume
-            # path is the fallback when a previous cycle crashed mid-LLM
-            # so failures here are exactly the ones we most need to
-            # surface.
             failed = (
                 getattr(self.llm_filter, "last_extraction_failures", []) or []
-                if llm_candidates else []
             )
             attempted = (
                 getattr(self.llm_filter, "last_batches_attempted", 0) or 0
-                if llm_candidates else 0
             )
             succeeded = (
                 getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
-                if llm_candidates else 0
             )
             recovery_failures = list(failed)
-            resume_total_parser_rows = (
-                resume_direct_parser_rows + resume_bahamut_parser_rows
-            )
-            resume_total_parser_posts = len(
-                resume_direct_parser_post_ids | resume_bahamut_parser_ids
-            )
-            metrics["resume_deterministic_parser_rows"] = (
-                resume_total_parser_rows
-            )
-            metrics["resume_bahamut_parser_rows"] = (
-                resume_bahamut_parser_rows
-            )
             metrics["resume_llm_input_posts"] = resume_llm_input_posts
             metrics["resume_llm_rows"] = resume_llm_result_rows
-
-            if llm_candidates:
-                logger.info(
-                    "Resume extraction: deterministic parser_rows=%d "
-                    "(direct_rows=%d, bahamut_rows=%d, parser_posts=%d); "
-                    "LLM rows=%d for %d input posts (batches: %d/%d "
-                    "succeeded, %d failed)",
-                    resume_total_parser_rows,
-                    resume_direct_parser_rows,
-                    resume_bahamut_parser_rows,
-                    resume_total_parser_posts,
-                    resume_llm_result_rows,
-                    resume_llm_input_posts,
-                    succeeded,
-                    attempted,
-                    len(failed),
-                )
+            logger.info(
+                "Resume LLM extraction: rows=%d for %d input posts "
+                "(batches: %d/%d succeeded, %d failed)",
+                resume_llm_result_rows, resume_llm_input_posts,
+                succeeded, attempted, len(failed),
+            )
             if failed:
                 logger.error(
                     "Resume: LLM batch failures: %d/%d batches lost",
                     len(failed), attempted,
-                )
-            elif not llm_candidates:
-                # No LLM candidates at all — every coarse-passed post
-                # in this resume batch was handled by deterministic
-                # parser (Wikiru / Fandom only). Surface this in the
-                # cycle log so it's observable that LLM quota was
-                # not consumed for extraction.
-                parser_codes = sum(
-                    len(it.get("codes_found") or []) for it in parser_extractions
-                )
-                logger.info(
-                    "Resume: all %d coarse-passed post(s) handled by "
-                    "deterministic parser (Wikiru / Fandom primary "
-                    "extraction); %d code(s) written, LLM not invoked.",
-                    len(needing_llm), parser_codes,
                 )
             # t_a212d9d6 Fix #1 + #2 + #4: shared extraction persistence
             # (same helper as fresh Step 5). Resume Layer 2 only
@@ -2267,19 +1676,18 @@ class CodeBot:
                 all_extracted,
                 fallback_raw_posts=list(needing_llm),
                 cold_start_suppression=resume_cold_start,
-                bahamut_parser_ids=resume_bahamut_parser_ids,
-                parser_marker_intents=resume_parser_marker_intents,
                 resume=True,
             )
 
             metrics["codes_inserted"] = (
                 metrics.get("codes_inserted", 0) + resume_result.inserted
             )
-            if resume_result.parser_markers_written:
-                metrics["parser_markers_written"] = (
-                    metrics.get("parser_markers_written", 0)
-                    + resume_result.parser_markers_written
-                )
+            # Mark only after the shared persistence call returns. If the
+            # process dies between extraction and persistence, the post stays
+            # eligible for the next resume cycle.
+            db.mark_llm_post_completions(
+                getattr(self.llm_filter, "completed_post_ids", set())
+            )
 
         # Layer 3: extracted but unpublished → publisher
         # Per t_fcd26825: route through the same cross-server composite path
@@ -3169,11 +2577,16 @@ def main():
     # ``startup_identity.emit_startup_identity_once`` — it owns the field
     # allowlist, sanitization, and boundedness. We do NOT enumerate
     # environment variables, never log credentials, and never crash if
-    # the documented metadata env vars are missing (the line renders
-    # ``unknown`` for each missing field).
+    # overrides are missing; the generated release manifest is used next,
+    # then ``unknown`` if neither source is valid.
     emit_startup_identity_once(logger=logger)
 
     bot = CodeBot()
+
+    # Probe both configured LLM endpoints once per process. The fine filter
+    # records each client/model's response-format mode so source batches do not
+    # rediscover the same capability through repeated 400/404 requests.
+    bot.llm_filter.probe_response_format_capabilities()
 
     # t_f8b16b11 F3: surface cold-start dependency state before the first
     # run_cycle(). The check is non-fatal — a degraded environment still

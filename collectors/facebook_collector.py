@@ -155,7 +155,6 @@ class FacebookCollector:
     def __init__(self):
         self._timeout = config.FACEBOOK_REQUEST_TIMEOUT_SECONDS
         self._cold_start_limit = config.FACEBOOK_COLD_START_LIMIT
-        self._incremental_limit = config.FACEBOOK_INCREMENTAL_LIMIT
         self._account = config.FACEBOOK_ACCOUNT_LABEL
         self._feed_url = config.FACEBOOK_FETCHRSS_FEED_URL
         self._min_items_healthy = config.FACEBOOK_MIN_ITEMS_HEALTHY
@@ -318,8 +317,8 @@ class FacebookCollector:
             logger.warning("Facebook FetchRSS parse failed: %s", e)
             return [], None, "parse_error"
         if not all_posts:
-            logger.warning(
-                "FetchRSS returned 0 items (account=%s, url=%s, min_healthy=%d)",
+            logger.info(
+                "FetchRSS healthy_empty: 0 items (account=%s, url=%s, min_healthy=%d)",
                 self._account, self._feed_url, self._min_items_healthy,
             )
             # 0 items is a healthy-but-empty state for Facebook
@@ -351,23 +350,16 @@ class FacebookCollector:
                 new_posts.append(post)
             if not checkpoint_seen and all_posts:
                 # P1-B: checkpoint GUID is no longer in the feed (the feed
-                # scrolled past it). Per audit F3: "若 last_seen_guid
-                # 不在目前 feed 中，不回傳 healthy empty；改為把目前
-                # feed 內最多 FACEBOOK_INCREMENTAL_LIMIT 或全部可見
-                # items 當作本輪增量，並產生 checkpoint_update 指向
-                # 最新 item." The DB code-level dedup is the publish
-                # gate; the checkpoint is just an optimization to avoid
-                # re-processing, so we can safely rebuild the baseline.
+                # scrolled past it or upstream GUIDs changed). Reprocess every
+                # currently visible item and advance to the newest. The DB is
+                # the duplicate-publish gate; dropping older visible items here
+                # would turn a bounded-work setting into permanent data loss.
                 baseline_rebuild = True
                 new_posts = list(all_posts)
             filtered_posts = new_posts
         else:
             # Cold start: take most recent N items (last N in feed order).
             filtered_posts = all_posts[-self._cold_start_limit:] if len(all_posts) > self._cold_start_limit else all_posts
-
-        # Apply incremental limit after checkpoint filtering.
-        if len(filtered_posts) > self._incremental_limit:
-            filtered_posts = filtered_posts[-self._incremental_limit:]
 
         if not filtered_posts:
             # All posts have already been seen — return empty with no checkpoint update.
@@ -384,20 +376,18 @@ class FacebookCollector:
 
         if baseline_rebuild:
             logger.warning(
-                "Facebook checkpoint GUID %r not in feed; rebuilding baseline "
-                "with %d visible item(s) (incremental_limit=%d). DB code-level "
-                "dedup prevents duplicate publishes; checkpoint is not the "
-                "publish gate (P1-B / audit F3).",
+                "facebook_history_gap: checkpoint GUID %r not in feed; "
+                "reprocessing all %d visible item(s). Completeness before the "
+                "oldest visible item cannot be guaranteed; DB dedup remains "
+                "the publish gate.",
                 checkpoint.get("last_seen_guid") if checkpoint else None,
-                len(filtered_posts),
-                self._incremental_limit,
+                len(all_posts),
             )
         else:
             logger.info(
-                "Facebook fetched %d posts (checkpoint=%s, limit=%d, total_items=%d)",
+                "Facebook fetched %d posts (checkpoint=%s, total_items=%d)",
                 len(filtered_posts),
                 last_seen_guid if last_seen_guid else "none",
-                self._incremental_limit if last_seen_guid else self._cold_start_limit,
                 len(all_posts),
             )
         return filtered_posts, checkpoint_update, None

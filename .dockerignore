@@ -1,0 +1,16 @@
+.git
+.gitignore
+.pi
+.pytest_cache
+.ruff_cache
+.venv*
+__pycache__
+*.py[cod]
+tests
+data
+*.db
+*.sqlite*
+*.log
+.env
+.env.*
+!.env.example

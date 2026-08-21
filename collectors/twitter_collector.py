@@ -27,6 +27,22 @@ _RSS_NAMESPACES = {"atom": "http://www.w3.org/2005/Atom"}
 _STATUS_RE = re.compile(r"/status/(\d+)")
 
 
+def _is_transient_instance_error(error: str | None) -> bool:
+    """Return whether an account failure should cool down the whole host.
+
+    Rate limits, server errors, and transport failures are instance-level.
+    Account-specific responses such as 403/404 and a healthy 200 feed with no
+    parsed items must still allow the next configured account to try the host.
+    """
+    if not error:
+        return False
+    return (
+        error.startswith("HTTP 429")
+        or bool(re.match(r"HTTP 5\d\d(?:\b|:)", error))
+        or error.startswith("request failed:")
+    )
+
+
 def _parse_nitter_rss(xml_text: str, account: str, server: str) -> list[dict]:
     """
     Parse Nitter RSS XML into normalized tweet dicts.
@@ -170,15 +186,16 @@ class TwitterCollector:
         - last_seen_text_snippet: str — first 160 chars of last text
     """
 
-    # Nitter instance health status
-    _instance_tried: dict[str, bool] = {}  # track known-bad instances per cycle
-
     def __init__(self):
         self._timeout = config.NITTER_REQUEST_TIMEOUT_SECONDS
         self._cold_start_limit = config.NITTER_COLD_START_LIMIT
-        self._incremental_limit = config.NITTER_INCREMENTAL_LIMIT
         self._min_items_healthy = config.NITTER_MIN_ITEMS_HEALTHY
         self._fallbacks = list(config.NITTER_FALLBACK_BASE_URLS)
+        if config.ENABLE_TWITTER and not self._fallbacks:
+            logger.warning(
+                "Nitter is enabled without NITTER_FALLBACK_BASE_URLS; "
+                "the primary instance is a single point of failure"
+            )
 
     def _fetch_rss(self, base_url: str, account: str, server: str) -> tuple[list[dict], str | None]:
         """
@@ -272,8 +289,10 @@ class TwitterCollector:
         all_tweets = []
         checkpoint_updates = {}
         unavailable_servers: list[str] = []
+        transiently_unavailable_instances: set[str] = set()
+        account_items = list(config.TWITTER_ACCOUNTS.items())
 
-        for server_key, account in config.TWITTER_ACCOUNTS.items():
+        for account_index, (server_key, account) in enumerate(account_items):
             server = server_key  # Use config key as-is (GL/JP), not uppercased
             account_unavailable = False
 
@@ -293,12 +312,15 @@ class TwitterCollector:
             # the cycle-level health policy.
             instance_chain = [config.NITTER_PRIMARY_BASE_URL] + list(self._fallbacks)
             tried: list[str] = []
+            skipped_cooldown: list[str] = []
             tweets: list[dict] = []
             last_error: str | None = None
             healthy = False
 
             for instance_url in instance_chain:
-                TwitterCollector._instance_tried[instance_url] = True
+                if instance_url in transiently_unavailable_instances:
+                    skipped_cooldown.append(instance_url)
+                    continue
                 tried.append(instance_url)
                 inst_tweets, inst_error = self._fetch_rss(
                     instance_url, account, server
@@ -310,15 +332,22 @@ class TwitterCollector:
                     tweets = inst_tweets
                     healthy = True
                     break
-                # Not healthy — record why and try the next instance.
+                # Not healthy — record why and try the next instance. A
+                # transient host failure is remembered for the rest of this
+                # cycle so the JP request cannot amplify a GL 429/timeout/5xx.
                 last_error = inst_error or (
                     f"0 parsed items (min_healthy={self._min_items_healthy})"
                 )
+                if _is_transient_instance_error(inst_error):
+                    transiently_unavailable_instances.add(instance_url)
 
             if not healthy:
+                if not tried and skipped_cooldown:
+                    last_error = "all configured instances in transient cooldown"
                 logger.warning(
-                    "Nitter unavailable for %s (account %s): tried %s — %s",
-                    server, account, tried, last_error,
+                    "Nitter unavailable for %s (account %s): tried %s, "
+                    "cooldown_skipped=%s — %s",
+                    server, account, tried, skipped_cooldown, last_error,
                 )
                 # Spec §4.2: when ALL instances are unhealthy (HTTP
                 # error or 0 parsed items), record
@@ -328,6 +357,8 @@ class TwitterCollector:
 
             if account_unavailable:
                 unavailable_servers.append(server)
+                if account_index < len(account_items) - 1:
+                    time.sleep(config.TWITTER_FETCH_DELAY_SECONDS)
                 continue
 
             # Apply limits based on checkpoint state
@@ -343,14 +374,16 @@ class TwitterCollector:
             else:
                 # Incremental: filter to only tweets with id > last_seen_id
                 last_num = int(last_seen_id)
+                # Process every visible newer item before advancing the
+                # checkpoint. A post-count cap here could skip older unseen
+                # items when the feed bursts and the checkpoint jumps ahead.
                 tweets = [t for t in tweets if int(t["id"]) > last_num]
-                tweets = _apply_cold_start_limit(tweets, self._incremental_limit)
                 direction = "incremental"
 
             logger.info(
-                "%s %s: %d tweets (checkpoint=%s, limit=%d)",
+                "%s %s: %d tweets (checkpoint=%s, limit=%s)",
                 direction, server, len(tweets), last_seen_id or "none",
-                self._incremental_limit if last_seen_id else self._cold_start_limit,
+                self._cold_start_limit if last_seen_id is None else "all-visible",
             )
 
             if tweets:
@@ -362,8 +395,9 @@ class TwitterCollector:
                     "last_seen_text_snippet": tweets[-1].get("text", "")[:160],
                 }
 
-            # Rate limit between accounts
-            if len(config.TWITTER_ACCOUNTS) > 1:
+            # Rate limit between accounts regardless of the previous
+            # account's health. Do not sleep after the final account.
+            if account_index < len(account_items) - 1:
                 time.sleep(config.TWITTER_FETCH_DELAY_SECONDS)
 
         # Deduplicate by id

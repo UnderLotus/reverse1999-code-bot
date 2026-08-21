@@ -115,10 +115,9 @@ NITTER_FALLBACK_BASE_URLS = [
 ]
 NITTER_REQUEST_TIMEOUT_SECONDS = float(os.getenv("NITTER_REQUEST_TIMEOUT_SECONDS", "20"))
 NITTER_COLD_START_LIMIT = int(os.getenv("NITTER_COLD_START_LIMIT", "20"))
-NITTER_INCREMENTAL_LIMIT = int(os.getenv("NITTER_INCREMENTAL_LIMIT", "20"))
 NITTER_MIN_ITEMS_HEALTHY = int(os.getenv("NITTER_MIN_ITEMS_HEALTHY", "1"))
 
-# Legacy aliases — read-only compatibility for old tests/scripts.
+# Delay between GL and JP Nitter account requests.
 TWITTER_FETCH_DELAY_SECONDS = float(os.getenv("TWITTER_FETCH_DELAY_SECONDS", "5"))
 TWITTER_ACCOUNTS = {
     "GL": "@Reverse1999_GL",
@@ -136,6 +135,12 @@ ENABLE_TWITTER = env_flag("ENABLE_TWITTER", default=True)
 # ── Database ─────────────────────────────────────────────────────────────────
 DB_PATH = os.getenv("DB_PATH", "data/r1999_codes.db")
 
+# ── Shared Jina Reader transport ──────────────────────────────────────────────
+JINA_READER_BASE_URL = os.getenv("JINA_READER_BASE_URL", "https://r.jina.ai")
+JINA_READER_MAX_BODY_BYTES = int(
+    os.getenv("JINA_READER_MAX_BODY_BYTES", "1048576")
+)
+
 # ── Bahamut collector ─────────────────────────────────────────────────────────
 # Public Bahamut thread; not a private value. Safe to keep as default.
 BAHAMUT_THREAD_URL = os.getenv(
@@ -147,29 +152,24 @@ BAHAMUT_REQUEST_TIMEOUT_SECONDS = int(os.getenv("BAHAMUT_REQUEST_TIMEOUT_SECONDS
 # the deploy default; ``desktop_html`` remains available as an immediate
 # rollback path for operators. Both are public, credential-free endpoints.
 BAHAMUT_JINA_READER_BASE_URL = os.getenv(
-    "BAHAMUT_JINA_READER_BASE_URL", "https://r.jina.ai"
+    "BAHAMUT_JINA_READER_BASE_URL", JINA_READER_BASE_URL
 )
-BAHAMUT_JINA_MAX_BODY_BYTES = int(os.getenv("BAHAMUT_JINA_MAX_BODY_BYTES", "1048576"))
+BAHAMUT_JINA_MAX_BODY_BYTES = int(
+    os.getenv("BAHAMUT_JINA_MAX_BODY_BYTES", str(JINA_READER_MAX_BODY_BYTES))
+)
 BAHAMUT_FETCH_PROVIDER = os.getenv("BAHAMUT_FETCH_PROVIDER", "jina_reader").strip().lower()
-# Raw HTML Co route is the primary Jina transport; desktop_html remains rollback.
-# t_e95ce493: Bahamut fixed-thread ingestion is RESTORED via the verified
-# Jina Reader path. The Doctor's goal is to bring the fixed first-floor
-# code list back into production; the desktop / mobile upstreams still
-# return 403 challenge pages, but ``jina_reader`` is the credential-free
-# provider proven against the canonical first-floor
-# (#post_13937 article#cf13937). Default ``True`` so a fresh deploy with
-# no env file at all exercises the verified path. Operators can still
-# flip to ``ENABLE_BAHAMUT=false`` to skip the source entirely, or
-# ``BAHAMUT_FETCH_PROVIDER=desktop_html`` for the legacy parser rollback.
+# Raw HTML Co route is the default Jina transport; desktop_html remains a
+# direct-fetch rollback. Disable the source explicitly when neither path is
+# suitable for the deployment.
 ENABLE_BAHAMUT = env_flag("ENABLE_BAHAMUT", default=True)
 
-# ── Startup build identity (kanban t_0e2812e2) ──────────────────────────────
+# ── Startup build identity ───────────────────────────────────────────────
 # Allowlisted, non-secret runtime values for the bounded process-startup
 # identity line emitted by ``startup_identity.emit_startup_identity_once``.
-# The Dockerfile is the documented source of truth — these ARG/ENV values
-# are baked into the image at build time so a clean CI image without
-# ``.git`` still reports a coherent identity. The Python layer never
-# reaches into ``.git``; ``startup_identity`` reads from these names only.
+# Clean releases normally resolve identity from generated
+# ``release_identity.json`` without ``.git``. These names remain bounded,
+# optional compatibility overrides; the literal ``unknown`` sentinel does not
+# mask valid manifest metadata.
 #
 # Field semantics:
 #   * R1999_RELEASE_VERSION  — image release tag (e.g. ``v1.3.0``).
@@ -223,21 +223,10 @@ FANDOM_GL_REQUEST_TIMEOUT_SECONDS = float(os.getenv("FANDOM_GL_REQUEST_TIMEOUT_S
 # Per-source enable flag — see ``ENABLE_TWITTER`` for the full contract.
 ENABLE_FANDOM = env_flag("ENABLE_FANDOM", default=True)
 
-# ── Web collector retry policy (t_b2c7f688) ────────────────────────────────
-# Three of the live-fetch collectors (Fandom GL, Bahamut TW, Wikiru JP) run
-# against upstreams that occasionally hiccup with ``ConnectionError`` /
-# ``ReadTimeout`` / ``RemoteDisconnected`` — the 6-hour cycle makes a pooled
-# keep-alive socket especially likely to be stale by the time the next cycle
-# reuses it. A bounded retry with explicit backoff is enough to absorb those
-# blips without thrashing the upstream.
-#
-# Schedule is fixed by the 博士 (3s / 6s / 9s). The default of
-# ``MAX_ATTEMPTS=4`` is "initial try + 3 retries" (4 attempts total
-# = 3 sleeps between them), so the full 3s / 6s / 9s schedule is
-# actually consumed in the worst case. The earlier default of 3
-# attempts only consumed 2 sleeps ([3s, 6s]) and the third backoff
-# (9s) was never reached. Tests patch this via monkeypatch on
-# ``WEB_COLLECTOR_RETRY_MAX_ATTEMPTS`` to keep the suite fast.
+# ── Shared web collector retry policy ────────────────────────────────────
+# Jina Reader, Wikiru, Fandom, Pocket Tactics, and Bahamut direct fetches
+# share bounded retries for transient connection and timeout failures.
+# Four attempts consume all three configured backoff delays.
 WEB_COLLECTOR_RETRY_MAX_ATTEMPTS = int(os.getenv("WEB_COLLECTOR_RETRY_MAX_ATTEMPTS", "4"))
 WEB_COLLECTOR_RETRY_BACKOFF_SECONDS = tuple(
     float(s) for s in os.getenv(
@@ -274,6 +263,7 @@ LLM_FALLBACK_BASE_URL = os.getenv("LLM_FALLBACK_BASE_URL", "")
 LLM_FALLBACK_API_KEY = os.getenv("LLM_FALLBACK_API" + "_KEY", "")
 LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "")
 LLM_MAX_INPUT_TOKENS = int(os.getenv("LLM_MAX_INPUT" + "_TOKENS", "20000"))
+LLM_MAX_OUTPUT_TOKENS = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "8192"))
 LLM_BATCH_TARGET_TOKENS = int(os.getenv("LLM_BATCH_TARGET" + "_TOKENS", "16000"))
 LLM_BATCH_MAX_POSTS = int(os.getenv("LLM_BATCH_MAX_POSTS", "12"))
 LLM_PROMPT_TOKEN_CHAR_RATIO = float(os.getenv("LLM_PROMPT_TOKEN" + "_CHAR_RATIO", "0.5"))
@@ -330,17 +320,14 @@ COARSE_FILTER_SCORE_HOLD = int(os.getenv("COARSE_FILTER_SCORE_HOLD", "1"))
 FACEBOOK_FETCHRSS_FEED_URL = os.getenv("FACEBOOK_FETCHRSS_FEED_URL", "")
 FACEBOOK_REQUEST_TIMEOUT_SECONDS = float(os.getenv("FACEBOOK_REQUEST_TIMEOUT_SECONDS", "30"))
 FACEBOOK_COLD_START_LIMIT = int(os.getenv("FACEBOOK_COLD_START_LIMIT", "5"))
-FACEBOOK_INCREMENTAL_LIMIT = int(os.getenv("FACEBOOK_INCREMENTAL_LIMIT", "5"))
 FACEBOOK_ACCOUNT_LABEL = os.getenv("FACEBOOK_ACCOUNT_LABEL", "Reverse1999_TW_Facebook")
 FACEBOOK_MIN_ITEMS_HEALTHY = int(os.getenv("FACEBOOK_MIN_ITEMS_HEALTHY", "1"))
 # Per-source enable flag — see ``ENABLE_TWITTER`` for the full contract.
 ENABLE_FACEBOOK = env_flag("ENABLE_FACEBOOK", default=True)
 
-# ── Pocket Tactics GL collector (t_e99d6284) ─────────────────────────────────
-# Pocket Tactics is the GL attributable-guide source selected by the
-# Bahamut-replacement investigation. The default URL is public; the
-# collector is a no-op when ``ENABLE_POCKETTACTICS`` is set to a falsy
-# value (see the per-source enable contract documented on ``ENABLE_TWITTER``).
+# ── Pocket Tactics GL collector ──────────────────────────────────────────
+# Public attributable-guide source; disabled when ENABLE_POCKETTACTICS is
+# false according to the shared per-source enable contract.
 POCKETTACTICS_URL = os.getenv(
     "POCKETTACTICS_URL",
     "https://www.pockettactics.com/reverse-1999/codes",

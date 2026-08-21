@@ -1,131 +1,95 @@
-"""
-R1999 Code Bot v2 — LLM batching utilities.
-
-Provides token-aware batch splitting so that LLM prompts stay under
-LLM_MAX_INPUT_TOKENS while maximising throughput per request.
-"""
+"""Token-aware source batching without lossy content truncation."""
 
 from __future__ import annotations
 
 import config
-from llm.prompts import (
-    SYSTEM_PROMPT,
-    estimate_tokens,
-    estimate_prompt_tokens,
-)
+from llm.prompts import SYSTEM_PROMPT, estimate_prompt_tokens, estimate_tokens
 
 
-def _post_entry_tokens(post: dict) -> int:
-    """Estimate tokens for a single post's entry in the JSON prompt."""
-    import json
-    entry = {
-        "id": post["id"],
-        "text": post.get("text", ""),
-        "account": post.get("account", ""),
-        "server": post.get("server", "UNKNOWN"),
-    }
-    return estimate_tokens(json.dumps(entry, ensure_ascii=False))
+def _text_budget_chars(system_prompt: str) -> int:
+    system_tokens = estimate_tokens(system_prompt)
+    available_tokens = max(
+        100,
+        config.LLM_MAX_INPUT_TOKENS - system_tokens - 300,
+    )
+    ratio = config.LLM_PROMPT_TOKEN_CHAR_RATIO
+    return max(200, int(available_tokens / ratio)) if ratio > 0 else available_tokens
 
 
-def make_batches(posts: list[dict], system_prompt: str = SYSTEM_PROMPT) -> list[list[dict]]:
+def split_post_text(post: dict, system_prompt: str = SYSTEM_PROMPT) -> list[dict]:
+    """Split one oversized post into overlapping, lossless source-order chunks.
+
+    Chunking is a transport/token-bound operation, not semantic extraction. Every
+    character from the source appears in at least one chunk; a small overlap keeps
+    values and descriptions together when a boundary lands between lines.
     """
-    Split a list of posts into batches that respect token limits.
+    if estimate_prompt_tokens([post], system_prompt) <= config.LLM_MAX_INPUT_TOKENS:
+        return [post]
 
-    Strategy
-    --------
-    - Hard cap: never exceed LLM_MAX_INPUT_TOKENS for a single batch.
-    - Soft target: aim for LLM_BATCH_TARGET_TOKENS but allow up to MAX.
-    - Size cap: never put more than LLM_BATCH_MAX_POSTS in one batch.
-    - Oversized single post: if one post alone exceeds MAX, truncate its
-      text and mark it (caller should handle text_truncated flag).
+    original = str(post.get("text", ""))
+    budget = _text_budget_chars(system_prompt)
+    overlap = min(400, max(80, budget // 50))
+    payload_budget = max(100, budget - 80)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while start < len(original):
+        end = min(len(original), start + payload_budget)
+        if end < len(original):
+            boundary = original.rfind("\n", start + payload_budget // 2, end)
+            if boundary > start:
+                end = boundary + 1
+        spans.append((start, end))
+        if end >= len(original):
+            break
+        start = max(start + 1, end - overlap)
 
-    Returns
-    -------
-    List of batches, each a list of post dicts.
-    """
+    count = len(spans)
+    chunks: list[dict] = []
+    for index, (start, end) in enumerate(spans, 1):
+        chunk = dict(post)
+        chunk["text"] = (
+            f"[Source content chunk {index}/{count}]\n"
+            + original[start:end]
+        )
+        chunk["source_chunk_index"] = index
+        chunk["source_chunk_count"] = count
+        chunk["source_chunk_start"] = start
+        chunk["source_chunk_end"] = end
+        chunk["source_text_chunked"] = True
+        if estimate_prompt_tokens([chunk], system_prompt) > config.LLM_MAX_INPUT_TOKENS:
+            raise ValueError(
+                "configured token estimate cannot fit a lossless source chunk"
+            )
+        chunks.append(chunk)
+    return chunks
+
+
+def make_batches(
+    posts: list[dict],
+    system_prompt: str = SYSTEM_PROMPT,
+) -> list[list[dict]]:
+    """Batch source posts under hard token/post limits without dropping content."""
+    expanded = [
+        chunk
+        for post in posts
+        for chunk in split_post_text(post, system_prompt=system_prompt)
+    ]
     batches: list[list[dict]] = []
-    current_batch: list[dict] = []
-
-    for post in posts:
-        post_tokens = _post_entry_tokens(post)
-        single_post_max = config.LLM_MAX_INPUT_TOKENS
-
-        # If this single post already exceeds the limit, truncate it first
-        # so the batch always stays within LLM_MAX_INPUT_TOKENS.
-        if post_tokens > single_post_max:
-            # Finalise any pending batch first
-            if current_batch:
-                batches.append(current_batch)
-                current_batch = []
-            batches.append([truncate_post_text(post, system_prompt=system_prompt)])
-            continue
-
-        # Check if adding this post would exceed MAX_INPUT_TOKENS
-        # We need to recalculate full prompt tokens for the tentative batch
-        tentative = current_batch + [post]
-        tentative_prompt_tokens = estimate_prompt_tokens(tentative, system_prompt)
-
-        if (
+    current: list[dict] = []
+    for post in expanded:
+        tentative = current + [post]
+        if current and (
             len(tentative) > config.LLM_BATCH_MAX_POSTS
-            or tentative_prompt_tokens > config.LLM_MAX_INPUT_TOKENS
+            or estimate_prompt_tokens(tentative, system_prompt)
+            > config.LLM_MAX_INPUT_TOKENS
         ):
-            # Push current batch and start a new one with this post
-            if current_batch:
-                batches.append(current_batch)
-            # Verify the single-post batch itself is within limit; if not, truncate.
-            post_estimate = estimate_prompt_tokens([post], system_prompt)
-            if post_estimate > config.LLM_MAX_INPUT_TOKENS:
-                current_batch = [truncate_post_text(post, system_prompt=system_prompt)]
-            else:
-                current_batch = [post]
+            batches.append(current)
+            current = [post]
         else:
-            current_batch.append(post)
-
-    if current_batch:
-        batches.append(current_batch)
-
+            current = tentative
+    if current:
+        batches.append(current)
     return batches
 
 
-def truncate_post_text(
-    post: dict,
-    max_chars: int | None = None,
-    system_prompt: str = SYSTEM_PROMPT,
-) -> dict:
-    """
-    Return a copy of the post with text truncated so estimated prompt tokens
-    for the single post stay under LLM_MAX_INPUT_TOKENS.
-
-    max_chars overrides the auto-calculated character limit (useful for
-    force-truncation when the caller needs a hard ceiling).
-
-    The original text is preserved under ``original_text`` for logging/debugging.
-    """
-    if max_chars is None:
-        # Derive max chars from token budget:
-        #   max_tokens = LLM_MAX_INPUT_TOKENS - system_prompt_tokens - overhead
-        #   overhead ≈ 50 tokens (response budget, JSON structure, etc.)
-        system_tokens = estimate_tokens(system_prompt)
-        overhead = 200  # extra breathing room
-        available = config.LLM_MAX_INPUT_TOKENS - system_tokens - overhead
-        ratio = config.LLM_PROMPT_TOKEN_CHAR_RATIO
-        max_chars = max(10, int(available / ratio)) if ratio > 0 else available
-
-    truncated = dict(post)
-    original = post.get("text", "")
-    if len(original) > max_chars:
-        # Preserve both the beginning and the end of long collection posts.
-        # Bahamut first-floor lists can append fresh codes near the tail; prefix-only
-        # truncation would silently drop exactly the data we need to extract.
-        marker = "\n...[truncated middle]...\n"
-        if max_chars > len(marker) + 20:
-            half = (max_chars - len(marker)) // 2
-            tail_chars = max_chars - len(marker) - half
-            truncated["text"] = original[:half] + marker + original[-tail_chars:]
-        else:
-            truncated["text"] = original[:max_chars]
-        truncated["text_truncated"] = True
-        truncated["original_text"] = original
-    else:
-        truncated["text_truncated"] = False
-    return truncated
+__all__ = ["make_batches", "split_post_text"]

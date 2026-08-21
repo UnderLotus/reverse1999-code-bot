@@ -26,17 +26,12 @@ Acceptance contract (kanban t_0e2812e2)
   * The whole line is bounded at ``_MAX_LINE_LENGTH`` (256 chars)
     after construction, so a maliciously long field cannot produce
     an unbounded log line.
-  * Docker/OCI alignment: the runtime values for ``release_version``,
-    ``commit_id``, and ``build_timestamp`` are resolved from the
-    explicit env vars ``R1999_RELEASE_VERSION`` /
-    ``R1999_GIT_COMMIT`` / ``R1999_BUILD_TIMESTAMP`` first (the
-    Docker ARG/ENV surface), then fall back to the documented
-    ``config`` allowlist (``config.R1999_RELEASE_VERSION`` /
-    ``config.R1999_GIT_COMMIT`` / ``config.R1999_BUILD_TIMESTAMP``)
-    set by the Dockerfile, then to ``unknown``. The intent is
-    that the Dockerfile is the single source of truth for image
-    build metadata; the runtime Python layer never reaches into
-    ``.git`` to guess values.
+  * Release provenance: the runtime values for ``release_version``,
+    ``commit_id``, and the legacy-named ``build_timestamp`` field resolve
+    from explicit allowlisted env overrides first, then the bounded generated
+    ``release_identity.json`` artifact, then ``unknown``. In the manifest,
+    ``build_timestamp`` is the deterministic source-commit timestamp—not the
+    NAS image rebuild time. Runtime never reaches into ``.git``.
 
 The module is intentionally side-effect-isolated:
 
@@ -57,8 +52,10 @@ Non-goals
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+from pathlib import Path
 import re
 from typing import Optional
 
@@ -95,6 +92,23 @@ _WHITESPACE_RUN_RE: "re.Pattern[str]" = re.compile(r"\s+")
 # Literal rendered when a field is missing / empty / oversized.
 _UNKNOWN: str = "unknown"
 
+# Generated during release preparation and copied into the clean release
+# artifact. Runtime resolution is anchored to this module, not the process CWD.
+_DEFAULT_MANIFEST_PATH = Path(__file__).with_name("release_identity.json")
+_MANIFEST_MAX_BYTES: int = 4096
+_MANIFEST_SCHEMA_VERSION: int = 1
+_MANIFEST_FIELDS = frozenset({"release_version", "commit_id", "build_timestamp"})
+_MANIFEST_KEYS = _MANIFEST_FIELDS | {"schema_version", "timestamp_kind"}
+_MANIFEST_PATTERNS = {
+    "release_version": re.compile(
+        r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$"
+    ),
+    "commit_id": re.compile(r"^[0-9a-f]{40}$"),
+    "build_timestamp": re.compile(
+        r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}(?:Z|[+-][0-9]{2}:[0-9]{2})$"
+    ),
+}
+
 
 # ── Logging surface ───────────────────────────────────────────────────────────
 
@@ -126,13 +140,9 @@ _emitted_this_process: bool = False
 #
 # Each entry is ``(field_name, env_var, config_attr, allowlist_pattern)``.
 #
-#   * ``env_var``            — Docker/OCI ARG/ENV surface; first-priority
-#                              source (the Dockerfile bakes these into the
-#                              image so a CI deploy is the documented
-#                              production path).
-#   * ``config_attr``        — module-level ``config.*`` attribute set by
-#                              the Dockerfile layer OR overridden at
-#                              runtime; secondary source.
+#   * ``env_var`` / ``config_attr`` — explicit compatibility overrides.
+#   * generated manifest            — normal clean-release provenance source.
+#   * ``unknown``                   — malformed/missing metadata fallback.
 #   * ``allowlist_pattern``  — final shape gate. Even if both env and
 #                              config are populated we still drop anything
 #                              that does not match this regex, because the
@@ -226,16 +236,20 @@ def _sanitize(value: object) -> str:
 
 
 def _coerce_field(
-    env_value: Optional[str], config_value: object, allowlist: "re.Pattern[str]"
+    env_value: Optional[str],
+    config_value: object,
+    manifest_value: object,
+    allowlist: "re.Pattern[str]",
 ) -> str:
     """Resolve one field's value with the documented priority chain.
 
     Priority order:
 
-      1. ``env_value`` — direct Docker ARG/ENV surface
-         (``R1999_*`` or ``BAHAMUT_FETCH_PROVIDER``).
-      2. ``config_value`` — module-level ``config.*`` attribute.
+      1. Explicit ``env_value`` / compatibility ``config_value``.
+      2. Generated release ``manifest_value``.
       3. ``_UNKNOWN``.
+
+    The literal ``unknown`` Docker/config sentinel is treated as absent.
 
     Whichever non-empty value wins is sanitized and then matched
     against ``allowlist``. A value that does not match the
@@ -246,7 +260,16 @@ def _coerce_field(
     The function never raises; missing / malformed input is the
     same as no input.
     """
-    raw: object = env_value if (env_value is not None and env_value != "") else config_value
+    # Docker ARG defaults use the literal ``unknown``. Treat that sentinel
+    # as absent so a generated clean-release manifest can supply the value.
+    # A non-empty explicit/config value remains authoritative even if malformed:
+    # malformed overrides fail closed to ``unknown`` rather than silently using
+    # a lower-priority manifest value.
+    raw: object = manifest_value
+    for candidate in (config_value, env_value):
+        sanitized_candidate = _sanitize(candidate)
+        if sanitized_candidate and sanitized_candidate != _UNKNOWN:
+            raw = candidate
     sanitized = _sanitize(raw)
     if not sanitized:
         return _UNKNOWN
@@ -267,12 +290,46 @@ def _truncate_line(line: str) -> str:
     return line[: _MAX_LINE_LENGTH - 3] + "..."
 
 
+def _load_release_manifest(
+    manifest_path: str | os.PathLike[str] | None = None,
+) -> dict[str, object]:
+    """Load a bounded generated manifest without ever raising.
+
+    The file is release metadata, not configuration. Its exact schema and
+    field shapes are validated; malformed, extra-key, or oversized files behave
+    exactly like a missing manifest.
+    """
+    path = Path(manifest_path) if manifest_path is not None else _DEFAULT_MANIFEST_PATH
+    try:
+        payload = path.read_bytes()
+        if len(payload) > _MANIFEST_MAX_BYTES:
+            return {}
+        decoded = json.loads(payload.decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(decoded, dict) or set(decoded) != _MANIFEST_KEYS:
+        return {}
+    if (
+        decoded.get("schema_version") != _MANIFEST_SCHEMA_VERSION
+        or decoded.get("timestamp_kind") != "source_commit"
+    ):
+        return {}
+    for key, pattern in _MANIFEST_PATTERNS.items():
+        value = decoded.get(key)
+        if not isinstance(value, str) or _sanitize(value) != value:
+            return {}
+        if not pattern.fullmatch(value):
+            return {}
+    return {key: decoded[key] for key in _MANIFEST_FIELDS}
+
+
 # ── Public API ───────────────────────────────────────────────────────────────
 
 
 def build_identity_record(
     *,
     env: Optional[dict[str, str]] = None,
+    manifest_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
     """Construct the startup identity record.
 
@@ -296,13 +353,17 @@ def build_identity_record(
         A new dict. Mutating it does not affect any cached state.
     """
     env_view = env if env is not None else os.environ
+    manifest = _load_release_manifest(manifest_path)
 
     record: dict[str, str] = {}
     for field_name, env_var, config_attr, pattern in _ALLOWED_FIELDS:
         env_value = env_view.get(env_var, "")
         config_value = getattr(config, config_attr, "")
+        manifest_value = manifest.get(field_name, "")
         allowlist = re.compile(pattern)
-        record[field_name] = _coerce_field(env_value, config_value, allowlist)
+        record[field_name] = _coerce_field(
+            env_value, config_value, manifest_value, allowlist
+        )
     return record
 
 

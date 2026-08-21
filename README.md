@@ -17,7 +17,7 @@ public sources
   ├─ Fandom Promotional Code page: GL supplement
   └─ Pocket Tactics codes page: GL attributable-guide supplement
         ↓
-normalization → coarse filtering → deterministic parsers / optional LLM extraction
+normalization → coarse eligibility → source-batched LLM extraction
         ↓
 SQLite deduplication and resume state
         ↓
@@ -60,12 +60,18 @@ Common settings:
 | `WIKIRU_PAGE_URL` | JP Wikiru redemption-code page. |
 | `FANDOM_GL_PAGE_URL` / `FANDOM_GL_API_URL` | GL Fandom page / MediaWiki API source. |
 | `POCKETTACTICS_URL` / `ENABLE_POCKETTACTICS` | GL Pocket Tactics attributable-guide source and enable flag. |
-| `LLM_PRIMARY_*` / `LLM_FALLBACK_*` | Optional OpenAI-compatible extraction models. |
+| `LLM_PRIMARY_*` / `LLM_FALLBACK_*` | Required primary OpenAI-compatible extraction endpoint; fallback is optional. |
 | `PUBLISH_DRY_RUN` | Keep `true` until live posting is intentionally enabled. |
 | `BLUESKY_HANDLE` / `BLUESKY_APP_PASSWORD` | Required only for live Bluesky publishing. |
 | `CYCLE_INTERVAL_HOURS` | Scheduler interval; default is 6 hours. |
 
+At process startup, the bot sends a bounded capability probe to each configured primary and fallback model. It logs and caches each model's `json_schema`, `json_object`, or plain-JSON mode for that process; no credentials or response content are logged.
+
 For live posting, set `PUBLISH_DRY_RUN=false` only after the database, logs, and formatted output have been checked.
+
+## Transport-specific checkpoints
+
+Fandom, Pocket Tactics, and Bahamut keep independent `jina` and `direct` transport slots inside the existing SQLite checkpoint row. Only the validated transport used by the current cycle updates its slot; the bot does not fetch both transports routinely. Switching transports may intentionally replay once if that transport has never been completed before. Legacy flat hashes migrate on the first validated observation without being copied into both slots; malformed v2 checkpoint JSON fails closed and preserves the stored bytes.
 
 ## Bahamut Jina transport
 
@@ -73,7 +79,7 @@ Bahamut is fetched credential-free through Jina Reader using the canonical `Co.p
 
 - **Trust boundary:** Jina Reader is the upstream trust root. The bot does not verify an origin signature and cannot detect content injected inside the accepted article.
 - **Fail-closed:** Invalid DOM identity, challenge pages, transport failures, malformed checkpoint state, and responses above `BAHAMUT_JINA_MAX_BODY_BYTES` do not advance the checkpoint.
-- **Upgrade:** Keep the existing v1.2.1 database. The first successful parse absorbs the current code snapshot as a semantic baseline without publishing historical codes.
+- **Upgrade:** Keep the existing database. Evergreen-page cold-start baselines remain suppressed from publishing; extraction completion is recorded only after durable persistence, and existing LLM attempt rows are backfilled once during DB initialization.
 - **Verification and rollback:** Review one dry-run checkpoint after deployment. Use `BAHAMUT_FETCH_PROVIDER=desktop_html` for degraded rollback or `ENABLE_BAHAMUT=false` to disable the source.
 
 ## Useful commands
@@ -99,14 +105,7 @@ PUBLISH_DRY_RUN=true python main.py
 ## Docker
 
 ```bash
-R1999_RELEASE_VERSION=v1.3.3
-R1999_GIT_COMMIT="$(git rev-parse HEAD)"
-R1999_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-docker build \
-  --build-arg R1999_RELEASE_VERSION="$R1999_RELEASE_VERSION" \
-  --build-arg R1999_GIT_COMMIT="$R1999_GIT_COMMIT" \
-  --build-arg R1999_BUILD_TIMESTAMP="$R1999_BUILD_TIMESTAMP" \
-  -t r1999-code-bot .
+docker build -t r1999-code-bot .
 mkdir -p ./data
 docker run --rm \
   --env-file .env \
@@ -115,6 +114,8 @@ docker run --rm \
   r1999-code-bot
 ```
 
+Clean release artifacts include `release_identity.json`, so ordinary Docker builds need no identity build arguments. A development checkout without a generated manifest reports metadata as `unknown`.
+
 Keep `PUBLISH_DRY_RUN=true` for first-run validation. Use a persistent mounted data directory for the SQLite database.
 
 ## Repository map
@@ -122,9 +123,9 @@ Keep `PUBLISH_DRY_RUN=true` for first-run validation. Use a persistent mounted d
 | Path | Purpose |
 | --- | --- |
 | `main.py`, `main_policy.py` | Scheduler, pipeline orchestration, health and checkpoint policy. |
-| `collectors/` | Nitter, Facebook, Bahamut, Wikiru, Fandom, and Pocket Tactics collectors and deterministic parsers. |
+| `collectors/` | Nitter, Facebook, Bahamut, Wikiru, Fandom, and Pocket Tactics collection and source normalization. |
 | `filters/` | Multilingual coarse-filter signals. |
-| `llm/` | Optional OpenAI-compatible fine-filter extraction and batching. |
+| `llm/` | Required-primary OpenAI-compatible extraction and batching; fallback endpoint optional. |
 | `publisher/` | Bluesky formatting and publishing. |
 | `storage/` | SQLite schema and database access. |
 | `docs/` | Deployment notes. |

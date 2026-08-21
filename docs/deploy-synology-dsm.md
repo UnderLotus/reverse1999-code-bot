@@ -34,21 +34,16 @@ Create a project directory and a data directory in a DSM shared folder. Example 
 
 ```bash
 cd <project-root>
-git clone <your-repository-url> repo
+git clone --branch release <your-repository-url> repo
 cd repo
-R1999_RELEASE_VERSION=v1.3.3
-R1999_GIT_COMMIT="$(git rev-parse HEAD)"
-R1999_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-docker build \
-  --build-arg R1999_RELEASE_VERSION="$R1999_RELEASE_VERSION" \
-  --build-arg R1999_GIT_COMMIT="$R1999_GIT_COMMIT" \
-  --build-arg R1999_BUILD_TIMESTAMP="$R1999_BUILD_TIMESTAMP" \
-  -t r1999-code-bot .
+docker build -t r1999-code-bot .
 ```
 
-Set `R1999_RELEASE_VERSION` to the release being deployed. These build
-arguments populate both the OCI image labels and the bounded
-`[startup-identity]` log line.
+The clean `release` branch includes `VERSION` and generated
+`release_identity.json`. A plain NAS rebuild therefore emits the release
+version, source revision, and deterministic source timestamp without `.git`
+or manually repeated build arguments. Explicit `R1999_*` values remain
+available only as optional overrides.
 
 If the DSM account cannot access the Docker socket, use the DSM-supported privilege flow for Docker commands or adjust the account's Container Manager permissions.
 
@@ -66,9 +61,11 @@ Start from the public placeholder file:
 cp <project-root>/repo/.env.example <project-root>/.env
 ```
 
-Build identity is intentionally absent from `.env.example`. Do not add the
-three `R1999_*` metadata names to this runtime env file: they would override
-the values baked into the image by the build command above.
+Build identity overrides are intentionally absent from `.env.example`.
+Do not add the three `R1999_*` metadata names to the runtime env file unless
+an override of the release manifest is intentional.
+
+The primary LLM endpoint is required for extraction; the fallback endpoint is optional and remains operator-configured. On every process start, each configured endpoint/model is probed independently with a bounded JSON request. The selected `json_schema`, `json_object`, or plain mode is logged and retained only for that process, so capability changes are re-evaluated after a restart.
 
 Required values for a live deployment:
 
@@ -139,15 +136,8 @@ Update source and rebuild:
 
 ```bash
 cd <project-root>/repo
-git pull
-R1999_RELEASE_VERSION=v1.3.3
-R1999_GIT_COMMIT="$(git rev-parse HEAD)"
-R1999_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-docker build \
-  --build-arg R1999_RELEASE_VERSION="$R1999_RELEASE_VERSION" \
-  --build-arg R1999_GIT_COMMIT="$R1999_GIT_COMMIT" \
-  --build-arg R1999_BUILD_TIMESTAMP="$R1999_BUILD_TIMESTAMP" \
-  -t r1999-code-bot .
+git pull --ff-only
+docker build -t r1999-code-bot .
 
 cd <project-root>
 docker compose up -d --force-recreate
@@ -160,11 +150,11 @@ mkdir -p <project-root>/backups
 cp <project-root>/data/r1999_codes.db <project-root>/backups/r1999_codes_$(date +%Y%m%d).db
 ```
 
-Clean old raw-payload / LLM-attempt records after backup:
+Raw-payload and LLM-attempt retention cleanup runs automatically at the end of every cycle. The optional `scripts/cleanup_raw_data.py` wrapper exists only on the development branch; the public release image intentionally excludes development scripts.
 
-```bash
-docker exec -it r1999-code-bot python scripts/cleanup_raw_data.py
-```
+## Transport checkpoint migration
+
+The existing checkpoint row is retained. Fandom, Pocket Tactics, and Bahamut store `jina` and `direct` evidence in `cursor_json.transport_slots`; only the transport that completed validation and durable raw ingestion advances its slot. A legacy flat hash is bound to the first validated transport only. Review `transport=... slot=...` log fields after the first fallback or provider switch.
 
 ## Troubleshooting
 
@@ -185,5 +175,6 @@ docker exec -it r1999-code-bot python scripts/cleanup_raw_data.py
 - [ ] `LLM_PRIMARY_BASE_URL`, `LLM_PRIMARY_API_KEY`, and `LLM_PRIMARY_MODEL` are set.
 - [ ] `FACEBOOK_FETCHRSS_FEED_URL` is set to the deployer's own feed URL.
 - [ ] `PUBLISH_DRY_RUN=true` first-run logs are healthy.
-- [ ] Database tables are created in the mounted data directory.
+- [ ] Database tables, including `llm_post_completions`, are created in the mounted data directory.
+- [ ] First snapshots from evergreen-page sources are baseline-suppressed; later cycles show durable LLM completion only after persistence.
 - [ ] Post format is checked before switching `PUBLISH_DRY_RUN=false`.

@@ -27,13 +27,14 @@ import requests
 from bs4 import BeautifulSoup
 
 import config
-from collectors.bahamut_parser import (
-    parse_bahamut_section,
-    render_bahamut_rows,
-)
 from collectors.retry import (
     TRANSIENT_EXCEPTIONS,
     fetch_with_retry,
+)
+from storage.checkpoints import (
+    build_transport_checkpoint_update,
+    is_transport_checkpoint_v2,
+    transport_checkpoint_slot,
 )
 
 logger = logging.getLogger(__name__)
@@ -330,336 +331,9 @@ def _build_synthetic_post(
     }
 
 
-def _validate_codes_in_section(section_text: str, codes: list[str]) -> list[str]:
-    """
-    Validate that each code is a genuine substring of section_text.
-
-    Rejects:
-      - placeholder-like strings (<code text>, ...)
-      - codes containing '/'
-      - codes not found verbatim in section_text
-    """
-    valid = []
-    for code in codes:
-        code_str = str(code).strip()
-        if not code_str:
-            continue
-        # Reject obvious placeholders
-        if re.match(r"^<[^>]+>$", code_str) or code_str == "...":
-            continue
-        # Reject codes containing '/'
-        if "/" in code_str:
-            continue
-        # Must be a verbatim substring
-        if code_str not in section_text:
-            continue
-        valid.append(code_str)
-    return valid
-
-
 def _text_sha256(text: str) -> str:
     """Return the full SHA256 hex digest for post content."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _normalise_semantic_rows(rows: list[dict]) -> list[dict]:
-    """Return the stable, complete parser-row shape used by every provider."""
-    return [
-        {
-            "code": str(row.get("code") or ""),
-            "server": str(row.get("server") or ""),
-            "expiry_hint": str(row.get("expiry_hint") or ""),
-            "expiry_format": str(row.get("expiry_format") or ""),
-        }
-        for row in rows
-    ]
-
-
-def _semantic_code_payload_sha256(posts: list[dict]) -> str:
-    """Hash complete deterministic-parser rows in fixed TW → JP → GL order."""
-    by_server = {str(post.get("server") or ""): post for post in posts}
-    payload: list[dict] = []
-    for server in _ORDERED_SERVERS:
-        post = by_server.get(server)
-        if post is None:
-            raise BahamutReaderError(
-                f"reader_sections_invalid:semantic_server_missing:{server}"
-            )
-        rows = parse_bahamut_section(post.get("text", ""), server)
-        if not rows:
-            raise BahamutReaderError(
-                f"reader_sections_invalid:empty_parser_rows:{server}"
-            )
-        payload.append(
-            {"server": server, "rows": _normalise_semantic_rows(rows)}
-        )
-    encoded = json.dumps(
-        payload,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return _text_sha256(encoded)
-
-
-# ── Bounded migration baseline identity (round-2 fix) ────────────────────────
-# A legacy ``last_seen_text_sha256`` checkpoint cannot be compared across
-# providers. On the one-time migration cycle we absorb the validated
-# snapshot as a baseline without exposing posts downstream; that baseline
-# must be replayable so the NEXT semantic delta does not re-emit every
-# migration-snapshot code as ``new``.
-#
-# The baseline is the provider-independent normalized parser row set:
-# ``{(server, code, expiry_hint, expiry_format)}`` — exactly the same
-# shape used by ``_semantic_code_payload_sha256``. We persist it as a
-# versioned JSON envelope (``{"version": 1, "rows": [...]}``) inside
-# the checkpoint ``cursor_json`` so the next cycle can compute the
-# delta against it instead of against an empty set.
-_BASELINE_IDENTITY_VERSION = 1
-# Defensive size cap. The baseline is supposed to be a few hundred rows
-# at most (one per server, bounded by the parser), but a malicious or
-# broken reader could hand us a giant first-floor blob. 256 KB keeps
-# the JSON envelope under the SQLite cursor_json practical limit and
-# is many orders of magnitude larger than any legitimate snapshot.
-BASELINE_IDENTITY_MAX_BYTES = 256 * 1024
-# Defensive row-count cap. 4096 rows is far above any plausible code
-# list and well below what would let a baseline checkpoint bloat the DB.
-BASELINE_IDENTITY_MAX_ROWS = 4096
-
-_BASELINE_ALLOWED_SERVERS = frozenset({"TW", "JP", "GL"})
-_BASELINE_MAX_CODE_LENGTH = 30
-_BASELINE_EXPIRY_FORMATS = frozenset({"date", "date_range", "none"})
-
-# Sentinel that signals "the ``baseline_identity`` key was ABSENT from the
-# persisted checkpoint dict" — distinct from any legitimate or corrupt value
-# (including falsey ones like ``[]``, ``""``, ``0``, ``None``, ``False``).
-# ``fetch_recent_posts`` uses it to decide whether to strict-decode the
-# stored value: an absent key is the legacy / fresh-DB migration path
-# (no baseline yet); a PRESENT-but-invalid value is a source failure and
-# must fail closed via ``_decode_baseline_identity``.
-_SENTINEL_ABSENT_BASELINE = object()
-
-
-def _baseline_json_bytes(envelope: dict) -> int:
-    return len(json.dumps(
-        envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8"))
-
-
-def _decode_baseline_identity(baseline: object) -> list[dict]:
-    """Strictly decode one persisted baseline envelope or fail closed."""
-    if not isinstance(baseline, dict):
-        raise BahamutReaderError("baseline_identity:envelope_not_dict")
-    if set(baseline) != {"version", "rows"}:
-        raise BahamutReaderError("baseline_identity:envelope_shape")
-    if baseline.get("version") != _BASELINE_IDENTITY_VERSION:
-        raise BahamutReaderError("baseline_identity:unsupported_version")
-    rows = baseline.get("rows")
-    if not isinstance(rows, list):
-        raise BahamutReaderError("baseline_identity:rows_not_list")
-    if len(rows) > BASELINE_IDENTITY_MAX_ROWS:
-        raise BahamutReaderError("baseline_identity:row_cap")
-    normalized: list[dict] = []
-    seen: set[tuple[str, str]] = set()
-    for row in rows:
-        if not isinstance(row, dict):
-            raise BahamutReaderError("baseline_identity:row_not_dict")
-        if set(row) != {"server", "code", "expiry_hint", "expiry_format"}:
-            raise BahamutReaderError("baseline_identity:row_shape")
-        server, code = row["server"], row["code"]
-        expiry_hint, expiry_format = row["expiry_hint"], row["expiry_format"]
-        if not isinstance(server, str) or server not in _BASELINE_ALLOWED_SERVERS:
-            raise BahamutReaderError("baseline_identity:server")
-        if (not isinstance(code, str) or not code or
-                len(code) > _BASELINE_MAX_CODE_LENGTH):
-            raise BahamutReaderError("baseline_identity:code")
-        if not isinstance(expiry_hint, str):
-            raise BahamutReaderError("baseline_identity:expiry_hint")
-        if not isinstance(expiry_format, str) or expiry_format not in _BASELINE_EXPIRY_FORMATS:
-            raise BahamutReaderError("baseline_identity:expiry_format")
-        key = (server, code)
-        if key in seen:
-            raise BahamutReaderError("baseline_identity:duplicate_row")
-        seen.add(key)
-        normalized.append({
-            "server": server, "code": code,
-            "expiry_hint": expiry_hint, "expiry_format": expiry_format,
-        })
-    if _baseline_json_bytes({"version": _BASELINE_IDENTITY_VERSION, "rows": normalized}) > BASELINE_IDENTITY_MAX_BYTES:
-        raise BahamutReaderError("baseline_identity:byte_cap")
-    return normalized
-
-
-def _merge_baseline_identity(previous: object, current: object) -> dict:
-    """Union validated identities; current metadata deterministically wins."""
-    previous_rows = _decode_baseline_identity(previous)
-    current_rows = _decode_baseline_identity(current)
-    merged = {(row["server"], row["code"]): row for row in previous_rows}
-    merged.update({(row["server"], row["code"]): row for row in current_rows})
-    rows = [merged[key] for key in sorted(merged)]
-    envelope = {"version": _BASELINE_IDENTITY_VERSION, "rows": rows}
-    if len(rows) > BASELINE_IDENTITY_MAX_ROWS:
-        raise BahamutReaderError("baseline_identity:row_cap")
-    if _baseline_json_bytes(envelope) > BASELINE_IDENTITY_MAX_BYTES:
-        raise BahamutReaderError("baseline_identity:byte_cap")
-    return envelope
-
-
-def _build_baseline_identity(posts: list[dict]) -> dict:
-    """Return the versioned, bounded baseline identity for ``posts``.
-
-    The result is the shape persisted in the migration checkpoint:
-    ``{"version": 1, "rows": [{"server": ..., "code": ..., ...}, ...]}``.
-    The row set is sorted by ``(server, code)`` so the snapshot is
-    stable across runs / providers, and truncated to
-    ``BASELINE_IDENTITY_MAX_ROWS`` so a malformed reader cannot blow
-    up the checkpoint JSON envelope.
-    """
-    rows: list[dict] = []
-    for post in posts:
-        server = str(post.get("server") or "")
-        section_text = post.get("text", "") or ""
-        if not server:
-            continue
-        for row in parse_bahamut_section(section_text, server):
-            rows.append(
-                {
-                    "server": server,
-                    "code": str(row.get("code") or ""),
-                    "expiry_hint": str(row.get("expiry_hint") or ""),
-                    "expiry_format": str(row.get("expiry_format") or ""),
-                }
-            )
-    rows.sort(key=lambda row: (row["server"], row["code"]))
-    envelope = {"version": _BASELINE_IDENTITY_VERSION, "rows": rows}
-    _decode_baseline_identity(envelope)
-    return envelope
-
-
-def _baseline_row_keys(baseline: dict | None) -> set[tuple[str, str]]:
-    """Return the ``{(server, code)}`` key set of a baseline identity envelope."""
-    return {(row["server"], row["code"])
-            for row in _decode_baseline_identity(baseline)}
-
-
-def _filter_posts_against_baseline(
-    posts: list[dict],
-    baseline_keys: set[tuple[str, str]],
-) -> tuple[list[dict], set[tuple[str, str]]]:
-    """Drop posts whose every parser row is in ``baseline_keys``.
-
-    Returns the kept posts plus the union of ``(server, code)`` keys
-    they DO carry, so the caller can extend the baseline atomically
-    on emit. Posts whose rows are entirely in the baseline collapse
-    to nothing (no new codes to publish, no posts to surface).
-
-    This is the round-2 fix for the legacy-migration replay: on a
-    cycle AFTER the migration baseline has been absorbed, only rows
-    absent from the baseline become new / publishable. Rows that
-    existed at migration time remain baseline forever and never
-    enter the publish queue.
-    """
-    if not baseline_keys:
-        return posts, set()
-    kept: list[dict] = []
-    new_keys: set[tuple[str, str]] = set()
-    for post in posts:
-        server = str(post.get("server") or "")
-        section_text = post.get("text", "") or ""
-        rows = parse_bahamut_section(section_text, server)
-        if not rows:
-            # No rows parsed — preserve the post verbatim (parser
-            # boundary / fixture shape). It will be re-classified
-            # on the next cycle when the parser matches.
-            kept.append(post)
-            continue
-        post_keys = {
-            (server, str(row.get("code") or ""))
-            for row in rows
-            if str(row.get("code") or "")
-        }
-        if post_keys.issubset(baseline_keys):
-            # Every row was in the migration baseline — suppress.
-            continue
-        kept.append(post)
-        new_keys |= {key for key in post_keys if key not in baseline_keys}
-    return kept, new_keys
-
-
-def _filter_post_codes_against_baseline(
-    posts: list[dict],
-    baseline_keys: set[tuple[str, str]],
-) -> list[dict]:
-    """Drop individual ``(code, server)`` rows inside each post that
-    are already in ``baseline_keys``.
-
-    A post whose rows are partly baseline and partly new must keep
-    ONLY the new rows so downstream extraction does not re-extract
-    migration-snapshot codes as new. Returns a deep-enough copy of
-    ``posts`` that mutates ``text`` to drop baseline rows in place.
-
-    This is the second half of the round-2 fix: callers that want
-    to keep the synthetic post shape but only emit delta rows use
-    this; callers that want to drop the whole post if every row is
-    baseline use ``_filter_posts_against_baseline``.
-    """
-    if not baseline_keys:
-        return posts
-    filtered: list[dict] = []
-    for post in posts:
-        server = str(post.get("server") or "")
-        section_text = post.get("text", "") or ""
-        rows = parse_bahamut_section(section_text, server)
-        if not rows:
-            filtered.append(post)
-            continue
-        new_rows = [
-            row for row in rows
-            if (server, str(row.get("code") or "")) not in baseline_keys
-        ]
-        suppressed_rows = len(rows) - len(new_rows)
-        logger.info(
-            "Bahamut baseline delta %s: total_rows=%d "
-            "baseline_rows=%d emitted_rows=%d",
-            server,
-            len(rows),
-            suppressed_rows,
-            len(new_rows),
-        )
-        if not new_rows:
-            continue
-
-        try:
-            kept_text = render_bahamut_rows(new_rows, server)
-        except ValueError as exc:
-            raise BahamutReaderError(
-                f"baseline_delta_render_invalid:{server}:{exc}"
-            ) from exc
-
-        # Text is the durable representation consumed by both the fresh and
-        # resume parser-primary paths. Prove that rendering preserved every
-        # logical row (including its expiry metadata and order) before the
-        # post can leave the collector boundary.
-        reparsed_rows = parse_bahamut_section(kept_text, server)
-        if reparsed_rows != new_rows:
-            raise BahamutReaderError(
-                "baseline_delta_roundtrip_mismatch:"
-                f"{server}:{len(reparsed_rows)}/{len(new_rows)}"
-            )
-
-        new_post = dict(post)
-        new_post["text"] = kept_text
-        new_post["content_sha256"] = _text_sha256(kept_text)
-        new_post["_bahamut_parser_rows"] = len(new_rows)
-        filtered.append(new_post)
-    return filtered
-
-
-def _apply_semantic_identity(posts: list[dict], semantic_sha: str) -> None:
-    """Use provider-independent semantic identity for post IDs and provenance."""
-    for post in posts:
-        post["source_parent_hash"] = semantic_sha
-        post["id"] = f"bh_{semantic_sha[:12]}_{post['server'].lower()}"
 
 
 def _reader_request_headers() -> dict[str, str]:
@@ -856,16 +530,11 @@ def _extract_created_at(header) -> tuple[str, str]:
     return fetched, "fetched_at"
 
 
-def _checkpoint_hash(checkpoint: dict | None) -> str | None:
-    """Read the Bahamut content-hash checkpoint from current or legacy shapes."""
-    if not checkpoint:
-        return None
-    if checkpoint.get("last_seen_text_sha256"):
-        return str(checkpoint["last_seen_text_sha256"])
-    # Compatibility with older nested callers that passed {"tw": {...}}.
-    nested = checkpoint.get("tw") or checkpoint.get("TW")
-    if isinstance(nested, dict) and nested.get("last_seen_text_sha256"):
-        return str(nested["last_seen_text_sha256"])
+def _checkpoint_hash(checkpoint: dict | None, transport: str = "direct") -> str | None:
+    """Read one Bahamut transport slot or an unscoped legacy hash."""
+    slot = transport_checkpoint_slot(checkpoint, transport)
+    if slot and slot.get("last_seen_text_sha256"):
+        return str(slot["last_seen_text_sha256"])
     return None
 
 
@@ -1066,26 +735,37 @@ class BahamutCollector:
         return fetch_with_retry(attempt, label="bahamut_jina_co_html")
 
     @staticmethod
-    def _parse_co_html(html: bytes, *, fetched_at: str, http_status: int) -> tuple[list[dict], dict]:
+    def _parse_co_html(
+        html: bytes,
+        *,
+        fetched_at: str,
+        http_status: int,
+    ) -> tuple[list[dict], dict]:
+        """Validate the fixed floor and split it into source sections."""
         soup = BeautifulSoup(html, "html.parser")
         title = soup.title.get_text(" ", strip=True) if soup.title else ""
         if THREAD_TITLE not in title:
             raise BahamutReaderError("reader_identity:title_mismatch")
         expected_canonical = "https://forum.gamer.com.tw/Co.php?bsn=75028&sn=13937"
-        canonical: list[str] = []
-        for link in soup.find_all("link", rel="canonical"):
-            href = link.get("href")
-            if href is None:
-                continue
-            # BeautifulSoup already HTML-decodes the attribute value, so the
-            # canonical link's ``&amp;``-encoded ``&`` comes back as ``&``.
-            canonical.append(str(href))
+        canonical = [
+            str(link.get("href"))
+            for link in soup.find_all("link", rel="canonical")
+            if link.get("href") is not None
+        ]
         if canonical != [expected_canonical]:
             raise BahamutReaderError("reader_identity:canonical_missing_or_ambiguous")
         sections = soup.select("section#post_13937")
         articles = soup.select("article#cf13937")
-        all_cf = soup.find_all("article", id=lambda value: isinstance(value, str) and value.startswith("cf"))
-        if len(sections) != 1 or len(articles) != 1 or len(all_cf) != 1 or all_cf[0].get("id") != "cf13937":
+        all_cf = soup.find_all(
+            "article",
+            id=lambda value: isinstance(value, str) and value.startswith("cf"),
+        )
+        if (
+            len(sections) != 1
+            or len(articles) != 1
+            or len(all_cf) != 1
+            or all_cf[0].get("id") != "cf13937"
+        ):
             raise BahamutReaderError("reader_identity:dom_identity_mismatch")
         section, article = sections[0], articles[0]
         if article not in section.find_all("article"):
@@ -1097,54 +777,32 @@ class BahamutCollector:
         update_dates = _parse_server_update_dates(title, fetched_at)
         raw_sha = _text_sha256(compact)
         posts, warnings = split_bahamut_sections(nl_text, compact, raw_sha)
-        if warnings or [p["server"] for p in posts] != _ORDERED_SERVERS:
+        if warnings or [post["server"] for post in posts] != _ORDERED_SERVERS:
             raise BahamutReaderError(
                 "reader_sections_invalid:"
                 + ",".join(warnings or ["server_order"])
             )
         for post in posts:
-            rows = parse_bahamut_section(post["text"], post["server"])
-            if not rows:
-                raise BahamutReaderError(
-                    f"reader_sections_invalid:empty_parser_rows:{post['server']}"
-                )
             post.update(
                 url=expected_canonical,
                 account=title,
                 created_at=fetched_at,
                 fetched_at=fetched_at,
                 server_update_date=update_dates[post["server"]],
-                _bahamut_parser_rows=len(rows),
                 raw_payload_sha256=raw_sha,
-                raw_payload_excerpt=compact[
-                    : config.RAW_PAYLOAD_EXCERPT_MAX_CHARS
-                ],
+                raw_payload_excerpt=compact[: config.RAW_PAYLOAD_EXCERPT_MAX_CHARS],
                 raw_source_kind="bahamut_jina_co_html",
             )
-        semantic_sha = _semantic_code_payload_sha256(posts)
-        _apply_semantic_identity(posts, semantic_sha)
-        baseline_identity = _build_baseline_identity(posts)
         update = {
-            "last_seen_code_payload_sha256": semantic_sha,
             "last_seen_text_sha256": raw_sha,
             "last_seen_created_at": fetched_at,
             "last_seen_url": expected_canonical,
-            "last_seen_text_snippet": compact[
-                : config.CHECKPOINT_SNIPPET_MAX_CHARS
-            ],
+            "last_seen_text_snippet": compact[: config.CHECKPOINT_SNIPPET_MAX_CHARS],
             "fetched_at": fetched_at,
             "http_status": http_status,
             "title": title,
             "canonical_url": expected_canonical,
             "server_update_dates": update_dates,
-            # Bounded migration baseline identity (round-2 fix). The
-            # provider-independent normalized parser-row set is
-            # persisted so the NEXT semantic delta can compute the
-            # genuine new/baseline split without re-emitting the
-            # migration snapshot as ``new``. Versioned for future
-            # migration-shape changes; see
-            # ``_build_baseline_identity`` for the row/byte caps.
-            "baseline_identity": baseline_identity,
         }
         return posts, update
 
@@ -1217,14 +875,7 @@ class BahamutCollector:
                 "reader_sections_invalid:" + ",".join(warnings or ["server_order"])
             )
 
-        from collectors.bahamut_parser import parse_bahamut_section
-
         for section in sections:
-            rows = parse_bahamut_section(section["text"], section["server"])
-            if not rows:
-                raise BahamutReaderError(
-                    f"reader_sections_invalid:empty_parser_rows:{section['server']}"
-                )
             section.update({
                 "url": canonical_url,
                 "account": title,
@@ -1234,7 +885,6 @@ class BahamutCollector:
                 "media_urls": [],
                 "_timestamp_source": "fetched_at",
                 "server_update_date": update_dates[section["server"]],
-                "_bahamut_parser_rows": len(rows),
                 "raw_payload_sha256": body_digest,
                 "raw_payload_excerpt": content[
                     : config.RAW_PAYLOAD_EXCERPT_MAX_CHARS
@@ -1260,199 +910,89 @@ class BahamutCollector:
     def fetch_recent_posts(
         self, checkpoint: dict | None = None
     ) -> tuple[list[dict], dict | None]:
-        """
-        Fetch the SeSe main-floor code list from Bahamut.
-
-        Every cycle re-fetches the fixed thread because the first floor is edited
-        in place. The checkpoint is the first floor's full SHA256 content hash;
-        if the hash is unchanged, nothing is returned and downstream LLM work is
-        skipped.
-
-        Production has exactly one Jina Co raw-HTML path. The legacy
-        ``legacy_json_fixture`` checkpoint-controlled branch that re-routed
-        ``jina_reader`` requests into the obsolete JSON-envelope parser was
-        removed (round-2 fix) — it was a test-only seam that contradicted the
-        active contract and could have been triggered into production by a
-        poisoned checkpoint row.
-
-        Migration baseline contract:
-          * A legacy ``last_seen_text_sha256`` checkpoint is migrated on the
-            first successful parse — the snapshot is absorbed into a
-            bounded baseline identity, zero posts are emitted, zero
-            ``extracted_codes`` rows are written, zero publisher calls.
-          * On subsequent cycles, every emitted post is filtered against
-            the persisted baseline identity so codes that existed at
-            migration time cannot be re-emitted as ``new``. Codes absent
-            from the baseline are the only rows that ever become
-            ``new`` / publishable.
-        """
-        if self._provider == "jina_reader":
-            html, fetched_at, http_status = self._fetch_co_html()
-            posts, checkpoint_update = self._parse_co_html(
-                html, fetched_at=fetched_at, http_status=http_status
+        """Fetch and emit the structurally split first floor on raw change."""
+        if isinstance(checkpoint, dict) and checkpoint.get("_transport_checkpoint_corrupted"):
+            raise ValueError(
+                "Bahamut checkpoint corrupted: "
+                + str(checkpoint.get("_transport_checkpoint_reason"))
             )
-        elif self._provider == "desktop_html":
+
+        def direct_snapshot() -> tuple[list[dict], dict | None]:
             thread_text = self._fetch_thread_html()
-            posts = self._parse_thread_html(
+            direct_posts = self._parse_thread_html(
                 thread_text,
                 thread_url=config.BAHAMUT_THREAD_URL,
                 server="TW",
                 thread_title=THREAD_TITLE,
             )
-            if not posts:
-                checkpoint_update = None
-            else:
-                semantic_sha = _semantic_code_payload_sha256(posts)
-                _apply_semantic_identity(posts, semantic_sha)
-                raw_sha = str(
-                    posts[0].get("raw_payload_sha256") or ""
-                )
-                fetched_at = str(posts[0].get("created_at") or "")
-                snippet = "".join(
-                    str(post.get("text") or "") for post in posts
-                )[: config.CHECKPOINT_SNIPPET_MAX_CHARS]
-                checkpoint_update = {
-                    "last_seen_code_payload_sha256": semantic_sha,
-                    "last_seen_text_sha256": raw_sha,
-                    "last_seen_created_at": fetched_at,
-                    "last_seen_url": config.BAHAMUT_THREAD_URL,
-                    "last_seen_text_snippet": snippet,
-                    "fetched_at": fetched_at,
-                    "canonical_url": config.BAHAMUT_THREAD_URL,
-                    # Provider-independent baseline identity is built
-                    # from the same parser rows that drive
-                    # ``semantic_sha``. Keeping it in the
-                    # ``desktop_html`` path means Co→desktop→Co
-                    # permutations preserve the full delta contract,
-                    # not just the hash. See
-                    # ``_build_baseline_identity`` for the row/byte
-                    # caps and the round-2 fix rationale.
-                    "baseline_identity": _build_baseline_identity(posts),
-                }
-        else:
-            raise ValueError(
-                f"Unsupported Bahamut fetch provider: {self._provider}"
-            )
-        if not posts:
-            raise ValueError("Bahamut main floor could not be parsed")
+            if not direct_posts:
+                return [], None
+            direct_sha = str(direct_posts[0].get("raw_payload_sha256") or "")
+            direct_fetched_at = str(direct_posts[0].get("created_at") or "")
+            snippet = "".join(
+                str(post.get("text") or "") for post in direct_posts
+            )[: config.CHECKPOINT_SNIPPET_MAX_CHARS]
+            return direct_posts, {
+                "last_seen_text_sha256": direct_sha,
+                "last_seen_created_at": direct_fetched_at,
+                "last_seen_url": config.BAHAMUT_THREAD_URL,
+                "last_seen_text_snippet": snippet,
+                "fetched_at": direct_fetched_at,
+                "http_status": 200,
+                "canonical_url": config.BAHAMUT_THREAD_URL,
+                "raw_source_kind": "bahamut_html",
+            }
 
-        semantic_sha = str(
-            (checkpoint_update or {}).get("last_seen_code_payload_sha256")
-            or posts[0].get("source_parent_hash")
-            or posts[0]["content_sha256"]
+        transport = "direct"
+        fallback_reason = None
+        if self._provider == "jina_reader":
+            try:
+                html, fetched_at, http_status = self._fetch_co_html()
+                posts, checkpoint_update = self._parse_co_html(
+                    html, fetched_at=fetched_at, http_status=http_status,
+                )
+                transport = "jina"
+            except (requests.RequestException, BahamutReaderError) as exc:
+                fallback_reason = f"{type(exc).__name__}:{exc}"
+                logger.warning(
+                    "Bahamut Jina fetch failed (%s); falling back to direct HTML",
+                    fallback_reason,
+                )
+                posts, checkpoint_update = direct_snapshot()
+        elif self._provider == "desktop_html":
+            posts, checkpoint_update = direct_snapshot()
+        else:
+            raise ValueError(f"Unsupported Bahamut fetch provider: {self._provider}")
+
+        if not posts or checkpoint_update is None:
+            raise ValueError("Bahamut main floor could not be parsed")
+        raw_sha = str(checkpoint_update.get("last_seen_text_sha256") or "")
+        checkpoint_update["transport"] = transport
+        checkpoint_update["raw_source_kind"] = checkpoint_update.get(
+            "raw_source_kind", "bahamut_jina_co_html" if transport == "jina" else "bahamut_html"
         )
-        checkpoint_semantic_sha = (checkpoint or {}).get(
-            "last_seen_code_payload_sha256"
-        )
-        # The baseline we filter against is the PREVIOUS cycle's
-        # baseline identity (loaded from the checkpoint argument), NOT
-        # the one we're about to persist in ``checkpoint_update``.
-        # Filtering against the current snapshot would always produce
-        # an empty delta (every row is in the snapshot of itself),
-        # which is exactly the round-2 regression we are fixing.
-        # Round-3 fix: distinguish an ABSENT ``baseline_identity`` key
-        # (no migration baseline yet) from a PRESENT-BUT-INVALID value
-        # (corrupted persisted state). Using ``... or {}`` would erase
-        # falsey-but-malformed values like ``[]``, ``""``, ``0``,
-        # ``None`` and falsey non-dicts, letting a corrupted row silently
-        # degrade into "no baseline" and replay the snapshot as ``new``.
-        # A corrupted persisted baseline is a source failure and must
-        # fail diagnostically via ``_decode_baseline_identity``.
-        prev_baseline_identity = (
-            (checkpoint or {}).get("baseline_identity", _SENTINEL_ABSENT_BASELINE)
-        )
-        # The current cycle's baseline is always advanced — even on
-        # the early-return paths below — so the next cycle can delta
-        # against it. ``checkpoint_update`` already carries the full
-        # snapshot baseline. Same key-presence rule applies.
-        current_baseline_identity = (
-            (checkpoint_update or {}).get(
-                "baseline_identity", _SENTINEL_ABSENT_BASELINE
+        checkpoint_update["observed_at"] = checkpoint_update.get("fetched_at") or datetime.now(timezone.utc).isoformat()
+        prior_slot = transport_checkpoint_slot(checkpoint, transport)
+        update = build_transport_checkpoint_update(checkpoint, transport, checkpoint_update)
+        if _checkpoint_hash(checkpoint, transport) == raw_sha:
+            if not is_transport_checkpoint_v2(checkpoint):
+                logger.info(
+                    "Bahamut transport=%s slot=migration-equal sha=%s",
+                    transport, raw_sha[:12],
+                )
+                return [], update
+            logger.info(
+                "Bahamut transport=%s slot=hit unchanged sha=%s",
+                transport, raw_sha[:12],
             )
-        )
-        # Decode the persisted envelope before any delta decision. A malformed
-        # checkpoint is a source failure, never an empty baseline fallback.
-        # Strict-decode whenever the key is PRESENT, regardless of truthiness:
-        # ``[]``, ``""``, ``0``, ``None`` and falsey non-dicts all fail
-        # diagnostically via ``_decode_baseline_identity``. An absent key
-        # (sentinel) is the only path that skips the strict decode — that
-        # path is the legacy / fresh-DB migration branch where the previous
-        # cycle genuinely has no baseline yet.
-        if prev_baseline_identity is not _SENTINEL_ABSENT_BASELINE:
-            _decode_baseline_identity(prev_baseline_identity)
-        if current_baseline_identity is not _SENTINEL_ABSENT_BASELINE:
-            _decode_baseline_identity(current_baseline_identity)
-        if prev_baseline_identity is not _SENTINEL_ABSENT_BASELINE:
-            if checkpoint_update is None:
-                raise BahamutReaderError("baseline_identity:update_missing")
-            checkpoint_update["baseline_identity"] = _merge_baseline_identity(
-                prev_baseline_identity, current_baseline_identity
-            )
-        if checkpoint_semantic_sha == semantic_sha:
-            logger.info("Bahamut semantic payload unchanged; skipping processing")
             return [], None
 
-        # A pre-semantic checkpoint cannot be compared across providers. After
-        # a fully validated parse, absorb the current semantic payload as a
-        # one-time migration baseline without exposing posts downstream. This
-        # intentionally trades the provider-switch window for no historical
-        # republish; deployment review must inspect the live migration sample.
-        if checkpoint and not checkpoint_semantic_sha:
-            logger.info(
-                "Bahamut legacy checkpoint migrated to semantic baseline: "
-                "semantic_sha=%s baseline_rows=%d",
-                semantic_sha[:12],
-                len((current_baseline_identity or {}).get("rows") or []),
-            )
-            return [], checkpoint_update
-
-        # Round-2 fix: filter every post against the PREVIOUS cycle's
-        # baseline identity. Migration-snapshot codes remain baseline
-        # forever and must NOT enter the publish queue on any future
-        # cycle; only codes absent from the previous baseline become
-        # new / publishable. The trimmed post shape (with baseline
-        # rows removed from ``text``) is propagated downstream so the
-        # LLM / parser path never sees a migration-snapshot code.
-        # Round-3: key-presence sentinel — when the persisted checkpoint
-        # had NO ``baseline_identity`` key, skip the filter (fresh-DB /
-        # migration branch); when the key was present, the strict decode
-        # above already validated the dict, so we can safely call
-        # ``_baseline_row_keys`` on it.
-        if prev_baseline_identity is not _SENTINEL_ABSENT_BASELINE:
-            baseline_keys = _baseline_row_keys(prev_baseline_identity)
-            kept_posts = _filter_post_codes_against_baseline(
-                posts, baseline_keys
-            )
-            if not kept_posts:
-                logger.info(
-                    "Bahamut semantic delta was entirely baseline; "
-                    "no new codes to emit (semantic_sha=%s)",
-                    semantic_sha[:12],
-                )
-                return [], checkpoint_update
-            suppressed = len(posts) - len(kept_posts)
-            if suppressed:
-                logger.info(
-                    "Bahamut migration baseline suppressed %d post(s) "
-                    "whose every code is in the migration snapshot",
-                    suppressed,
-                )
-            posts = kept_posts
-
-        if self._provider == "jina_reader":
-            for post in posts:
-                actual_rows = len(
-                    parse_bahamut_section(post["text"], post["server"])
-                )
-                expected_rows = post.get("_bahamut_parser_rows")
-                if expected_rows is None or actual_rows != int(expected_rows):
-                    raise BahamutReaderError(
-                        "reader_sections_invalid:parser_row_mismatch:"
-                        f"{post.get('server')}:{actual_rows}/{expected_rows}"
-                    )
-
-        logger.info("Bahamut semantic payload changed: %s", semantic_sha[:12])
-        return posts, checkpoint_update
+        logger.info(
+            "Bahamut transport=%s slot=%s sha=%s fallback=%s",
+            transport, "miss" if prior_slot is None else "changed",
+            raw_sha[:12], fallback_reason or "none",
+        )
+        return posts, update
 
     @staticmethod
     def _parse_thread_html(

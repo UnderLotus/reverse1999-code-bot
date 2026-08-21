@@ -1,14 +1,22 @@
 """
 R1999 Code Bot v2 — Coarse filter engine.
 
-Multi-signal scoring (see §2.3 of research report):
-  score >= 3  → pass (send to LLM fine filter)
-  score 1-2   → hold (re-evaluate next round)
-  score <= 0  → discard
+Posts from every configured collector are passed straight to the LLM. The
+score remains stored for observability only; it is not a correctness gate.
 """
 
 from filters.signals import evaluate_all_signals
 import config
+
+
+_LLM_DIRECT_PLATFORMS = frozenset({
+    "twitter",
+    "facebook",
+    "bahamut",
+    "wikiru_jp",
+    "fandom_gl",
+    "pockettactics_gl",
+})
 
 
 def coarse_filter(
@@ -18,13 +26,10 @@ def coarse_filter(
     platform: str = "",
 ) -> dict:
     """
-    Run the coarse filter on a single post's text.
+    Score one post and decide whether it reaches extraction.
 
-    Returns:
-        passed: bool       — True if score >= pass threshold
-        score: int
-        matched_signals: list[str]
-        verdict: str       — "passed", "held", or "discarded"
+    Every configured source platform passes to its source-specific LLM
+    prompt. The lexical score only gates legacy/unknown source types.
     """
     result = evaluate_all_signals(
         text=text,
@@ -34,25 +39,30 @@ def coarse_filter(
     )
 
     score = result["total_score"]
+    matched_signals = list(result["matched_signals"])
+    platform_key = (platform or "").lower()
+
+    if platform_key in _LLM_DIRECT_PLATFORMS:
+        score = max(score, config.COARSE_FILTER_SCORE_PASS)
+        matched_signals.append("source:llm_direct")
 
     if score >= config.COARSE_FILTER_SCORE_PASS:
         return {
             "passed": True,
             "score": score,
-            "matched_signals": result["matched_signals"],
+            "matched_signals": matched_signals,
             "verdict": "passed",
         }
-    elif score >= config.COARSE_FILTER_SCORE_HOLD:
+    if score >= config.COARSE_FILTER_SCORE_HOLD:
         return {
             "passed": False,
             "score": score,
-            "matched_signals": result["matched_signals"],
+            "matched_signals": matched_signals,
             "verdict": "held",
         }
-    else:
-        return {
-            "passed": False,
-            "score": score,
-            "matched_signals": result["matched_signals"],
-            "verdict": "discarded",
-        }
+    return {
+        "passed": False,
+        "score": score,
+        "matched_signals": matched_signals,
+        "verdict": "discarded",
+    }

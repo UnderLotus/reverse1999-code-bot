@@ -156,6 +156,16 @@ CREATE TABLE IF NOT EXISTS llm_extraction_attempts (
 CREATE INDEX IF NOT EXISTS idx_llm_attempts_post ON llm_extraction_attempts(post_id);
 CREATE INDEX IF NOT EXISTS idx_llm_attempts_age ON llm_extraction_attempts(attempted_at);
 
+-- Durable completion for the generic direct-LLM extraction stage. Diagnostic
+-- attempts above do not imply completion: this row is written only after the
+-- extracted observations have been persisted successfully.
+CREATE TABLE IF NOT EXISTS llm_post_completions (
+    post_id TEXT PRIMARY KEY REFERENCES raw_posts(id),
+    completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_llm_completions_completed_at
+    ON llm_post_completions(completed_at);
+
 -- ── App-level key/value settings (t_f8b16b11 F3) ─────────────────────────────
 -- Used for one-shot operator-facing markers (e.g. "first-run health check
 -- has been published") that must survive container restarts but are not

@@ -1,44 +1,18 @@
 """
 Shared extraction persistence pipeline.
 
-Refactor (ticket "Refactor shared extraction persistence path"): fresh
-Step 5 and resume Layer 2 used to carry two parallel copies of the same
-persistence sequence:
+Fresh and resume paths share one sequence:
 
-    extraction output
+    LLM extraction output
     -> trusted post context
     -> observation flattening
     -> same-cycle reconciliation
     -> canonical winner insert
     -> loser provenance
-    -> parser-handled completion markers
 
-This module owns that sequence.  The callers in ``main.py`` keep
-extraction routing (parser / LLM), cold-start *decision*, metrics
-accounting, and publishing; they only pass path-specific inputs into
-:func:`persist_extractions` and consume the returned
-:class:`PersistenceResult`.
-
-Invariants preserved here (all previously enforced per-call-site):
-
-* **Trusted authority** — source authority comes from the trusted
-  ``raw_posts.platform`` context (``build_post_context_lookup``), never
-  from parser / LLM extraction output.
-* **Global reconciliation** — ``reconcile_same_cycle_observations`` is
-  called exactly once over the whole batch.
-* **Canonical ownership** — a loser observation adds provenance only;
-  it never overwrites an existing canonical row's reward / expiry /
-  source_url.
-* **Winner identity** — the skip set uses
-  ``(normalized_code, normalized_server, post_id)``, never ``post_id``
-  or ``(code, server)`` alone.
-* **Durable-before-complete** — parser-handled markers are written only
-  after canonical + provenance persistence commits.  Marker write
-  failures are non-fatal: the next cycle re-parses and the
-  UNIQUE(code, server) index dedups.
-* **Cold-start suppression** — the caller passes a ``post_id ->
-  reason`` mapping; this module only applies the
-  ``publish_state='baseline_suppressed'`` tagging.
+Callers retain cold-start decisions, metrics, and publishing. This module owns
+persistence and preserves trusted authority, global reconciliation, canonical
+ownership, winner identity, and cold-start suppression.
 """
 
 import logging
@@ -83,11 +57,10 @@ def _db():
 
 
 # ── t_a212d9d6 Fix #2 + #1: build trusted raw-post context lookup ─────────
-# Per the audit (item 2): ``parser_extractions`` and LLM extraction dicts
-# omit ``platform``; the existing ``authority_for_platform(item.get('platform',''))``
-# fallback then labelled everything as Bahamut, which silently demoted
-# official Facebook / Pocket Tactics rows in the reconciliation. The
-# fix: build a ``post_id → {platform, source_authority}`` lookup from
+# Extraction rows omit trusted source metadata; derive platform, source URL,
+# and authority from the collector-owned ``raw_posts`` context so untrusted
+# model output cannot demote official observations. Build a
+# ``post_id → {platform, source_authority, source_url}`` lookup from
 # ``raw_posts`` (the trusted collector-asserted platform) ONCE per
 # Step 5 / resume Layer 2 call, and use it to derive the authority for
 # every observation in that cycle. Source authority is a *closed ladder*
@@ -101,7 +74,7 @@ def build_post_context_lookup(
     *,
     fallback_raw_posts: list[dict] | None = None,
 ) -> dict[str, dict]:
-    """Return ``{post_id: {"platform": ..., "source_authority": ...}}``.
+    """Return ``{post_id: {"platform": ..., "source_authority": ..., "source_url": ...}}``.
 
     Sources, in order:
 
@@ -135,9 +108,13 @@ def build_post_context_lookup(
             out[pid] = {
                 "platform": platform,
                 "source_authority": authority_for_platform(platform),
+                "source_url": post.get("url") or "",
             }
     # 2. DB lookup for any post_id still missing.
-    missing = [pid for pid in post_ids if pid and pid not in out]
+    missing = [
+        pid for pid in post_ids
+        if pid and (pid not in out or not out[pid].get("source_url"))
+    ]
     if missing:
         rows = _db().get_raw_posts_by_ids(missing)
         for row in rows:
@@ -145,6 +122,7 @@ def build_post_context_lookup(
             out[row["id"]] = {
                 "platform": platform,
                 "source_authority": authority_for_platform(platform),
+                "source_url": row.get("url") or "",
             }
     return out
 
@@ -190,8 +168,10 @@ def _build_observation_rows(
                 "server": server,
                 "expiry_hint": item.get("expiry_hint") or "",
                 "reward_description": item.get("reward_description") or "",
-                "source_url": item.get("source_url") or "",
+                "source_url": ctx.get("source_url") or "",
                 "source_authority": source_authority,
+                "code_in_image": bool(item.get("code_in_image")),
+                "confidence": item.get("confidence"),
                 "post_id": post_id,
             })
     return observations
@@ -203,8 +183,6 @@ class PersistenceResult:
 
     inserted: int = 0
     provenance_recorded: int = 0
-    bahamut_markers_written: int = 0
-    parser_markers_written: int = 0
     # Post_ids whose canonical row was tagged baseline_suppressed this
     # call. Exposed for observability; callers may ignore it.
     suppressed_post_ids: list[str] = field(default_factory=list)
@@ -215,8 +193,6 @@ def persist_extractions(
     *,
     fallback_raw_posts: list[dict],
     cold_start_suppression: dict[str, str],
-    bahamut_parser_ids: set[str],
-    parser_marker_intents: list[tuple[str, str]],
     resume: bool = False,
 ) -> PersistenceResult:
     """Persist one extraction batch through the shared pipeline.
@@ -229,14 +205,9 @@ def persist_extractions(
       4. reconcile the whole batch ONCE
       5. insert canonical winners
       6. record loser provenance
-      7. write parser-handled completion markers AFTER persistence
 
     ``resume`` selects the resume Layer 2 log wording (and its quieter
     success logging); it does NOT change any persistence behavior.
-
-    Marker writes are non-fatal per post: a failure only costs a wasted
-    parser pass next cycle (dedup is guaranteed by the UNIQUE(code,
-    server) index), never data loss.
 
     The caller keeps its own metrics dict; this function only returns
     counts via :class:`PersistenceResult`.
@@ -272,12 +243,15 @@ def persist_extractions(
         winner_post_id = winner.get("post_id", "")
         winner_authority = (
             post_context.get(winner_post_id, {}).get("source_authority")
-            or winner.get("source_authority")
             or authority_for_platform("")
         )
         item_reward = str(winner.get("reward_description") or "")
         item_expiry_hint = str(winner.get("expiry_hint") or "")
-        item_source_url = str(winner.get("source_url") or "")
+        # Source URLs are collector-owned metadata. Never fall back to the
+        # model-provided field when the trusted raw post is unavailable.
+        item_source_url = str(
+            post_context.get(winner_post_id, {}).get("source_url") or ""
+        )
         suppressed_reason = cold_start_suppression.get(winner_post_id)
         # Build the canonical insert kwargs. The
         # ``insert_extracted_code_with_provenance`` helper
@@ -291,8 +265,8 @@ def persist_extractions(
             source_authority=winner_authority,
             reward_description=item_reward,
             expiry_hint=item_expiry_hint,
-            code_in_image=False,
-            confidence=None,
+            code_in_image=bool(winner.get("code_in_image")),
+            confidence=winner.get("confidence"),
             source_url=item_source_url,
             publish_state=(
                 "baseline_suppressed"
@@ -432,92 +406,5 @@ def persist_extractions(
                     code_n, server_n,
                     obs_authority, obs_post_id,
                 )
-
-    # 7. Durable-before-complete: parser-handled markers land only
-    # AFTER every canonical / provenance write above committed.
-    #
-    # t_7ba66bcd: doing this inside ``extract_codes`` wrote the marker
-    # before the canonical rows existed — a crash in between silently
-    # dropped the codes on the next cycle (production-run-120).
-    #
-    # The marker is written per-post so a partial insert still records
-    # markers only for the posts whose rows actually landed. Per-post
-    # try/except keeps a single DB hiccup from aborting the whole
-    # batch; the cycle log surfaces any failure.
-    for post_id in bahamut_parser_ids:
-        try:
-            _db().mark_parser_handled(post_id, "bahamut")
-            result.bahamut_markers_written += 1
-        except Exception as exc:  # noqa: BLE001 — observability, never fatal
-            if resume:
-                logger.warning(
-                    "t_7ba66bcd: resume mark_parser_handled failed "
-                    "for Bahamut post_id=%s: %s; the next cycle will "
-                    "re-run the deterministic parser (regression-safe)",
-                    post_id, exc,
-                )
-            else:
-                logger.warning(
-                    "t_7ba66bcd: mark_parser_handled failed for "
-                    "Bahamut post_id=%s: %s; the next cycle will "
-                    "re-run the deterministic parser (regression-safe, "
-                    "no data loss)",
-                    post_id, exc,
-                )
-
-    # t_cdaf93c5 B1: flush the Wikiru / Fandom / Pocket Tactics /
-    # Facebook parser-handled marker intents in the same
-    # AFTER-insert block. A fault in any prior persistence step
-    # leaves the marker count at 0 for that post, so the next cycle
-    # reselects the post and the parser / UNIQUE(code, server)
-    # index guard the dedup.
-    for post_id, parser_label in parser_marker_intents:
-        if not post_id:
-            continue
-        try:
-            _db().mark_parser_handled(post_id, parser_label)
-            result.parser_markers_written += 1
-        except Exception as exc:  # noqa: BLE001 — observability, never fatal
-            if resume:
-                logger.warning(
-                    "t_cdaf93c5 B1: resume mark_parser_handled "
-                    "failed for %s post_id=%s: %s; the next cycle "
-                    "will re-run the deterministic parser "
-                    "(regression-safe, no data loss)",
-                    parser_label, post_id, exc,
-                )
-            else:
-                logger.warning(
-                    "t_cdaf93c5 B1: mark_parser_handled failed for "
-                    "%s post_id=%s: %s; the next cycle will re-run "
-                    "the deterministic parser (regression-safe, "
-                    "no data loss)",
-                    parser_label, post_id, exc,
-                )
-
-    if result.bahamut_markers_written and not resume:
-        logger.info(
-            "t_7ba66bcd: persisted parser-handled marker for "
-            "%d Bahamut post(s) AFTER insert; next cycle's resume "
-            "query will skip them",
-            result.bahamut_markers_written,
-        )
-    if result.parser_markers_written:
-        if resume:
-            logger.info(
-                "t_cdaf93c5 B1: persisted parser-handled marker for "
-                "%d resume Wikiru/Fandom/PocketTactics/Facebook "
-                "post(s) AFTER insert + provenance; next cycle's "
-                "resume query will skip them",
-                result.parser_markers_written,
-            )
-        else:
-            logger.info(
-                "t_cdaf93c5 B1: persisted parser-handled marker for "
-                "%d Wikiru/Fandom/PocketTactics/Facebook post(s) "
-                "AFTER insert + provenance; next cycle's resume "
-                "query will skip them",
-                result.parser_markers_written,
-            )
 
     return result

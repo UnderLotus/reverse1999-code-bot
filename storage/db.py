@@ -132,6 +132,41 @@ def init_db():
         columns=("source_authority",),
     )
 
+    # Generic direct-LLM completion is durable only after extraction
+    # persistence. Existing databases are backfilled exactly once from
+    # successful legacy attempts; later attempts are never auto-promoted.
+    _ensure_table(
+        conn,
+        table="llm_post_completions",
+        ddl="""
+        CREATE TABLE IF NOT EXISTS llm_post_completions (
+            post_id TEXT PRIMARY KEY REFERENCES raw_posts(id),
+            completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+    )
+    _ensure_index(
+        conn,
+        table="llm_post_completions",
+        index_name="idx_llm_completions_completed_at",
+        columns=("completed_at",),
+    )
+    backfill_marker = "llm_post_completions_backfill_v1"
+    marker_row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = ?", (backfill_marker,)
+    ).fetchone()
+    if marker_row is None:
+        conn.execute(
+            """INSERT OR IGNORE INTO llm_post_completions(post_id)
+               SELECT DISTINCT post_id FROM llm_extraction_attempts WHERE success = 1"""
+        )
+        conn.execute(
+            """INSERT INTO app_settings(key, value) VALUES (?, 'done')
+               ON CONFLICT(key) DO NOTHING""",
+            (backfill_marker,),
+        )
+        conn.commit()
+
     # ── t_b9320ff3 round-3: atomic legacy NOCASE migration ─────────────
     # Wrap the collision reconciliation + index rebuild in a single
     # transaction so a partial state is impossible. If the legacy
@@ -2235,78 +2270,6 @@ def upsert_llm_extraction_attempt(
     conn.close()
 
 
-# t_2fc51d55: parser-handled completion marker. Wikiru / Fandom
-# coarse-passed posts are extracted by their deterministic parser
-# without going through the LLM. ``get_coarse_passed_unprocessed()``
-# only consults ``llm_extraction_attempts`` to decide if a post still
-# needs work, so without a marker row the same post is returned by
-# resume Layer 2 on every cycle (re-running the parser, attempting
-# duplicate inserts; for Fandom expired-only posts, parser returns
-# rows but ``include_expired=False`` strips them → 0 extractions,
-# no ``extracted_codes`` row → infinite resume loop). To break the
-# loop, we record a marker row in the same table the
-# ``get_coarse_passed_unprocessed()`` consults. The marker is named
-# explicitly so the contract is unambiguous:
-#
-#   * ``prompt_excerpt`` = ``"parser:<platform>"`` — distinguishes a
-#     deterministic-parser success from an LLM success. LLM attempts
-#     set ``prompt_excerpt`` to a non-empty user-prompt excerpt
-#     (first 500 chars), so a literal ``"parser:wikiru"`` / ``"parser:fandom"``
-#     prefix is a strong signal that no LLM was called.
-#   * ``response_json`` = ``None`` — the parser does not produce a
-#     JSON response; the field stays NULL to make this obvious in
-#     queries.
-#   * ``error_message`` = ``None`` — the parser succeeded, no error.
-#   * ``success`` = ``True`` — this is the gate that makes
-#     ``get_coarse_passed_unprocessed()`` skip the post from now on.
-#
-# Callers (main.py fresh Step 5 + resume Layer 2) invoke this helper
-# after the parser produces at least one row, regardless of whether
-# any of those rows survive downstream filtering (e.g. Fandom
-# ``include_expired=False`` strips expired rows). The post has been
-# deterministically handled either way; re-running the parser would
-# produce the same rows and try to insert the same codes.
-#
-# Audit contract (t_2fc51d55 B1):
-#   * Resume Wikiru parser-handled → ``get_coarse_passed_unprocessed()``
-#     skips the post.
-#   * Resume Fandom active+expired parser-handled → same.
-#   * Resume Fandom expired-only parser-handled → no ``extracted_codes``
-#     row, never enters ``get_unpublished_codes()`` /
-#     ``get_codes_needing_publish()``, and skipped by
-#     ``get_coarse_passed_unprocessed()``.
-#   * Fresh Step 5 parser-handled Wikiru / Fandom → next cycle's
-#     resume query skips them.
-#   * Parser 0 row → LLM fallback path is unchanged (LLMFineFilter
-#     writes its own ``llm_extraction_attempts`` row).
-def mark_parser_handled(
-    post_id: str,
-    parser_label: str,
-    *,
-    batch_index: int = 0,
-) -> None:
-    """Record a parser-handled completion marker for a coarse-passed post.
-
-    See module docstring above for the contract. ``parser_label`` is
-    the platform identifier (e.g. ``"wikiru"``, ``"fandom"``).
-    """
-    if not post_id:
-        # Defensive: never crash the cycle on a missing post_id.
-        return
-    conn = get_connection()
-    conn.execute(
-        """
-        INSERT INTO llm_extraction_attempts
-            (post_id, batch_index, prompt_excerpt, response_json,
-             success, error_message, tokens_used)
-        VALUES (?, ?, ?, NULL, 1, NULL, NULL)
-        """,
-        (post_id, batch_index, f"parser:{parser_label}"),
-    )
-    conn.commit()
-    conn.close()
-
-
 def get_unprocessed_raw_posts(limit: int) -> list[dict]:
     """Return raw_posts that have no coarse_filter_results entry (unprocessed)."""
     conn = get_connection()
@@ -2330,16 +2293,14 @@ def get_coarse_passed_unprocessed(
 ) -> list[dict]:
     """Return coarse-passed posts that still need LLM processing.
 
-    P1-A: cross-cycle resume. Posts are returned when ANY of:
-      - they have never been sent to the LLM (``le.post_id IS NULL``), OR
-      - the LLM never produced a successful attempt for them, AND the most
-        recent attempt is older than the retry window (so we don't burn the
-        endpoint inside a 60s cooldown — audit F1: "retry 間隔必須大於 60 秒").
+    P1-A: cross-cycle resume. A post is returned only when it has no durable
+    ``llm_post_completions`` row and either has never been attempted or its
+    most-recent diagnostic attempt is older than the retry window.
 
-    Posts whose latest attempt is a recent failure (within the window) are
-    skipped; they become eligible again once the window elapses. Posts with
-    at least one successful attempt are never re-queued — the
-    ``extracted_codes`` code+server unique index is the dedup gatekeeper.
+    Recent attempts are skipped to avoid burning the endpoint inside the
+    cooldown. Attempt success is diagnostic only: a successful LLM response
+    before a persistence crash must become eligible again, while durable
+    completion always suppresses resume.
     """
     if retry_window_seconds is None:
         retry_window_seconds = int(getattr(config, "LLM_RETRY_MIN_INTERVAL_SECONDS", 60))
@@ -2349,6 +2310,10 @@ def get_coarse_passed_unprocessed(
         SELECT rp.* FROM raw_posts rp
         JOIN coarse_filter_results cfr ON rp.id = cfr.post_id
         WHERE cfr.passed = 1
+          AND NOT EXISTS (
+            SELECT 1 FROM llm_post_completions lc
+            WHERE lc.post_id = rp.id
+          )
           AND (
             -- Never attempted.
             NOT EXISTS (
@@ -2356,20 +2321,14 @@ def get_coarse_passed_unprocessed(
               WHERE le.post_id = rp.id
             )
             OR
-            -- Attempted but no success yet AND the most-recent attempt
-            -- is older than the retry window (so we can safely retry).
-            (
-              NOT EXISTS (
-                SELECT 1 FROM llm_extraction_attempts le
-                WHERE le.post_id = rp.id AND le.success = 1
-              )
-              AND datetime((
-                SELECT attempted_at FROM llm_extraction_attempts
-                WHERE post_id = rp.id
-                ORDER BY id DESC
-                LIMIT 1
-              )) < datetime('now', ?)
-            )
+            -- The most-recent diagnostic attempt is older than the retry
+            -- window. Success before a persistence crash remains resumable.
+            datetime((
+              SELECT attempted_at FROM llm_extraction_attempts
+              WHERE post_id = rp.id
+              ORDER BY id DESC
+              LIMIT 1
+            )) < datetime('now', ?)
           )
         ORDER BY rp.fetched_at ASC
         LIMIT ?
@@ -2378,6 +2337,45 @@ def get_coarse_passed_unprocessed(
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+
+def mark_llm_post_completions(post_ids: set[str] | list[str] | tuple[str, ...]) -> int:
+    """Mark successfully persisted extraction posts as complete.
+
+    The caller invokes this only after ``persist_extractions`` returns.
+    Empty IDs are ignored and writes are idempotent.
+    """
+    ids = sorted({str(pid) for pid in post_ids if pid})
+    if not ids:
+        return 0
+    conn = get_connection()
+    conn.executemany(
+        "INSERT OR IGNORE INTO llm_post_completions(post_id) VALUES (?)",
+        [(pid,) for pid in ids],
+    )
+    count = conn.total_changes
+    conn.commit()
+    conn.close()
+    return count
+
+
+def get_llm_post_completions(post_ids: list[str] | None = None) -> set[str]:
+    """Return durable completion IDs, optionally restricted to post IDs."""
+    conn = get_connection()
+    if post_ids is None:
+        rows = conn.execute("SELECT post_id FROM llm_post_completions").fetchall()
+    else:
+        ids = sorted({str(pid) for pid in post_ids if pid})
+        if not ids:
+            conn.close()
+            return set()
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT post_id FROM llm_post_completions WHERE post_id IN ({placeholders})",
+            ids,
+        ).fetchall()
+    conn.close()
+    return {str(row["post_id"]) for row in rows}
 
 
 # ── cleanup ───────────────────────────────────────────────────────────────────
@@ -2426,8 +2424,8 @@ def cleanup_raw_data(now: datetime = None) -> dict:
         )
         raw_cleared += cur.rowcount
 
-    # Clear payload fields of old LLM extraction attempts (keep row as stage marker
-    # so get_coarse_passed_unprocessed() still sees the post was already attempted).
+    # Clear payload fields of old diagnostic LLM attempts. Their timestamps still
+    # enforce retry cooldown; durable stage completion lives in llm_post_completions.
     # We keep post_id, success, tokens_used, attempted_at; null out the large payloads.
     cur.execute(
         """UPDATE llm_extraction_attempts

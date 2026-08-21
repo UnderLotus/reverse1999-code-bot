@@ -17,7 +17,7 @@ R1999 Code Bot 會監控公開的《重返未來：1999》兌換碼來源，擷�
   ├─ Fandom Promotional Code 頁：GL 補充來源
   └─ Pocket Tactics codes 頁：GL 可歸屬攻略來源
         ↓
-正規化 → 粗篩 → deterministic parser / optional LLM extraction
+正規化 → 粗略資格判斷 → 依來源 batching 的 LLM extraction
         ↓
 SQLite 去重與 resume state
         ↓
@@ -60,12 +60,18 @@ PUBLISH_DRY_RUN=true python main.py
 | `WIKIRU_PAGE_URL` | JP Wikiru 兌換碼頁。 |
 | `FANDOM_GL_PAGE_URL` / `FANDOM_GL_API_URL` | GL Fandom 頁面 / MediaWiki API 來源。 |
 | `POCKETTACTICS_URL` / `ENABLE_POCKETTACTICS` | GL Pocket Tactics 可歸屬攻略來源與啟用開關。 |
-| `LLM_PRIMARY_*` / `LLM_FALLBACK_*` | Optional OpenAI-compatible extraction models。 |
+| `LLM_PRIMARY_*` / `LLM_FALLBACK_*` | Primary OpenAI-compatible extraction endpoint 必填；fallback optional。 |
 | `PUBLISH_DRY_RUN` | live posting 前保持 `true`。 |
 | `BLUESKY_HANDLE` / `BLUESKY_APP_PASSWORD` | 只有 live Bluesky publishing 需要。 |
 | `CYCLE_INTERVAL_HOURS` | Scheduler interval；預設 6 小時。 |
 
+Process 啟動時，bot 會對已設定的 primary 與 fallback model 分別送出 bounded capability probe，並在該 process 內記錄其 `json_schema`、`json_object` 或 plain-JSON mode；不會記錄 credentials 或 response content。
+
 若要 live posting，先確認 database、logs 與 formatted output，再把 `PUBLISH_DRY_RUN=false`。
+
+## Transport-specific checkpoint
+
+Fandom、Pocket Tactics 與 Bahamut 會在既有 SQLite checkpoint row 內分別保存 `jina` 與 `direct` slot。每輪只更新本輪實際成功且被採用的 transport，不會平常同時 fetch 兩邊。第一次切換到尚未完成過的 transport 可能安全地重跑一次。舊版 flat hash 只在第一次驗證成功時綁定到當下 transport，不會複製到兩個 slot；malformed v2 checkpoint JSON 會 fail closed 且保留原始 bytes。
 
 ## 巴哈姆特 Jina 傳輸
 
@@ -73,7 +79,7 @@ PUBLISH_DRY_RUN=true python main.py
 
 - **信任邊界：**Jina Reader 是 upstream trust root。Bot 不驗 origin signature，也無法偵測 accepted article 內部被注入的內容。
 - **Fail-closed：**DOM identity 錯誤、challenge page、transport failure、損壞的 checkpoint state，或 response 超過 `BAHAMUT_JINA_MAX_BODY_BYTES` 時，都不會推進 checkpoint。
-- **升級：**保留現有 v1.2.1 database。第一次成功解析會把目前 code snapshot 吸收成 semantic baseline，不發布歷史碼。
+- **升級：**保留現有 database。長青頁來源的 cold-start baseline 仍會抑制發布；LLM extraction 只有在資料持久化成功後才記為完成，既有 LLM attempt rows 只在 DB 初始化時一次性 backfill。
 - **驗證與 rollback：**部署後先檢查一次 dry-run checkpoint。可用 `BAHAMUT_FETCH_PROVIDER=desktop_html` 降級回滾，或用 `ENABLE_BAHAMUT=false` 停用來源。
 
 ## 常用指令
@@ -99,14 +105,7 @@ PUBLISH_DRY_RUN=true python main.py
 ## Docker
 
 ```bash
-R1999_RELEASE_VERSION=v1.3.3
-R1999_GIT_COMMIT="$(git rev-parse HEAD)"
-R1999_BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-docker build \
-  --build-arg R1999_RELEASE_VERSION="$R1999_RELEASE_VERSION" \
-  --build-arg R1999_GIT_COMMIT="$R1999_GIT_COMMIT" \
-  --build-arg R1999_BUILD_TIMESTAMP="$R1999_BUILD_TIMESTAMP" \
-  -t r1999-code-bot .
+docker build -t r1999-code-bot .
 mkdir -p ./data
 docker run --rm \
   --env-file .env \
@@ -115,6 +114,8 @@ docker run --rm \
   r1999-code-bot
 ```
 
+Clean release 產物包含 `release_identity.json`，一般 Docker build 不需要 identity build arguments；未生成 manifest 的開發 checkout 會將 metadata 顯示為 `unknown`。
+
 第一次驗證請保持 `PUBLISH_DRY_RUN=true`。SQLite database 應放在 persistent mounted data directory。
 
 ## Repository map
@@ -122,9 +123,9 @@ docker run --rm \
 | Path | 用途 |
 | --- | --- |
 | `main.py`, `main_policy.py` | Scheduler、pipeline orchestration、health 與 checkpoint policy。 |
-| `collectors/` | Nitter、Facebook、Bahamut、Wikiru、Fandom、Pocket Tactics collectors 與 deterministic parsers。 |
+| `collectors/` | Nitter、Facebook、Bahamut、Wikiru、Fandom、Pocket Tactics 的採集與來源正規化。 |
 | `filters/` | Multilingual coarse-filter signals。 |
-| `llm/` | Optional OpenAI-compatible fine-filter extraction 與 batching。 |
+| `llm/` | Primary 必填、fallback optional 的 OpenAI-compatible extraction 與 batching。 |
 | `publisher/` | Bluesky 格式化與 publishing。 |
 | `storage/` | SQLite schema 與 database access。 |
 | `docs/` | Deployment notes。 |

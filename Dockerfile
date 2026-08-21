@@ -1,37 +1,9 @@
-# ── R1999 Code Bot Dockerfile (kanban t_0e2812e2) ────────────────────────────
-#
-# OCI label alignment
-# -------------------
-# We declare the three OCI image-metadata labels that are explicitly
-# supported by this project (``org.opencontainers.image.version``,
-# ``org.opencontainers.image.revision``, ``org.opencontainers.image.created``)
-# and forward them to the same allowlisted env vars the Python layer
-# reads. The runtime startup-identity record
-# (``startup_identity.emit_startup_identity_once``) derives its values
-# from those env vars, NOT from ``.git``, so a clean image without
-# ``.git`` still reports a coherent identity line.
-#
-# Build-time ARG defaults
-# -----------------------
-# The Dockerfile declares ``ARG`` for each metadata field with the
-# literal ``unknown`` as the default. Docker does NOT consult
-# ``SOURCE_DATE_EPOCH`` here — that environment variable is a
-# reproducible-builds convention for tools that opt into it
-# (e.g. ``dpkg``, ``rpm``); the Dockerfile makes no attempt to
-# consume it, and the runtime ``R1999_BUILD_TIMESTAMP`` therefore
-# lands on ``unknown`` unless the operator passes
-# ``--build-arg R1999_BUILD_TIMESTAMP=<ISO-8601>`` explicitly.
-# Operators can override every field at build time via
-# ``--build-arg``:
-#
-#   docker build \
-#     --build-arg R1999_RELEASE_VERSION=v1.3.0 \
-#     --build-arg R1999_GIT_COMMIT=$(git rev-parse HEAD) \
-#     --build-arg R1999_BUILD_TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
-#     -t r1999-code-bot:latest .
-#
-# After the build the runtime process surfaces a single bounded
-# ``[startup-identity]`` log line under the standard logger.
+# ── R1999 Code Bot Dockerfile ────────────────────────────────────────────────
+# Clean release artifacts contain ``release_identity.json``. The Python runtime
+# reads that bounded file without Git, so normal NAS builds need no metadata
+# arguments. The legacy ARG/ENV surface remains an optional explicit override
+# and can populate OCI labels; with no args those labels stay ``unknown`` while
+# the startup log falls through the sentinel to the generated manifest.
 
 FROM python:3.12-slim
 
@@ -48,16 +20,8 @@ WORKDIR /app
 # ── Build metadata (default = unknown so a clean no-arg build still works) ───
 ARG R1999_RELEASE_VERSION=unknown
 ARG R1999_GIT_COMMIT=unknown
-# Build timestamp default is the literal ``unknown``. A clean
-# ``docker build`` without ``--build-arg R1999_BUILD_TIMESTAMP=...``
-# therefore lands on ``unknown`` — Docker does NOT consult
-# ``SOURCE_DATE_EPOCH`` (that variable is a reproducible-builds
-# convention honoured by tools that opt into it such as
-# ``dpkg``/``rpm``, not by ``ARG`` defaults). Operators who want
-# the timestamp set must pass an explicit ISO-8601 value at
-# build time; passing an empty string here would render as the
-# literal ``unknown`` after sanitization, never as a
-# clock-skewed empty field.
+# Optional legacy override. With no argument, runtime treats ``unknown`` as
+# absent and uses the deterministic source timestamp from the release manifest.
 ARG R1999_BUILD_TIMESTAMP=unknown
 ARG BAHAMUT_FETCH_PROVIDER=jina_reader
 
@@ -68,7 +32,7 @@ ARG BAHAMUT_FETCH_PROVIDER=jina_reader
 # ``[startup-identity]`` log line.
 LABEL org.opencontainers.image.title="r1999-code-bot" \
       org.opencontainers.image.description="Reverse: 1999 Code Bot — gift-code aggregator, filter, and Bluesky publisher" \
-      org.opencontainers.image.source="https://github.com/undersquid/reverse1999_code_bot" \
+      org.opencontainers.image.source="https://github.com/UnderLotus/reverse1999-code-bot" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${R1999_RELEASE_VERSION}" \
       org.opencontainers.image.revision="${R1999_GIT_COMMIT}" \

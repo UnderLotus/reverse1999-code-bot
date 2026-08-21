@@ -76,28 +76,52 @@ KNOWN_NON_CODE_TEMPLATES = [
 
 # ── Code pattern regexes ─────────────────────────────────────────────────────
 
-# ASCII PascalCase (e.g. PaperCuttingHeron, KungFuOfficerDebut)
-RE_PASCAL_CASE = re.compile(r'\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b')
-
-# ASCII alphanumeric with digits, 5-16 chars (e.g. 5YRBRF9, T7DY9VEF)
-RE_ALPHANUMERIC = re.compile(r'\b[A-Za-z0-9]{5,16}\b')
-
-# ASCII mixed with digits (e.g. 7StarRocket1999)
-RE_MIXED_DIGITS = re.compile(r'\b[A-Za-z][A-Za-z0-9]{4,24}\b')
-
-# Japanese text (Hiragana + Katakana + Kanji), 4-20 chars
-RE_JAPANESE = re.compile(
-    r'[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF]{4,20}'
+# ASCII PascalCase (e.g. PaperCuttingHeron, KungFuOfficerDebut).
+# Hashtags / mentions are excluded: campaign tags commonly look PascalCase but
+# are not redemption codes.
+RE_PASCAL_CASE = re.compile(
+    r'(?<![#@])\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b'
+)
+_RE_PASCAL_CODE_CONTEXT = re.compile(
+    r'(?im)(?:\b(?:code|key)\s*[:：]\s*'
+    r'[A-Z][a-z]+(?:[A-Z][a-z]+)+\b'
+    r'|^\s*[A-Z][a-z]+(?:[A-Z][a-z]+)+\s*[:：]\s*\d'
+    r'|^\s*[▷▶•*\-]?\s*[A-Z][a-z]+(?:[A-Z][a-z]+)+\s*$)'
 )
 
-# Chinese text (CJK Unified + fullwidth forms), 4-20 chars
+# ASCII code token with at least one letter AND one digit, 5-16 chars
+# (e.g. 5YRBRF9, T7DY9VEF). Ordinary words and bare dates must not match.
+RE_ALPHANUMERIC = re.compile(
+    r'(?<![#@])\b(?=[A-Za-z0-9]{5,16}\b)'
+    r'(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+\b'
+)
+
+# Mixed-case ASCII code with digits, 5-25 chars (e.g. 7StarRocket1999).
+RE_MIXED_DIGITS = re.compile(
+    r'(?<![#@])\b(?=[A-Za-z0-9]{5,25}\b)'
+    r'(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[a-z])'
+    r'(?=[A-Za-z0-9]*\d)[A-Za-z0-9]+\b'
+)
+
+# Japanese code-like text requires at least one Hiragana / Katakana character;
+# otherwise a Han-only Chinese run would also match the shared Kanji range.
+RE_JAPANESE = re.compile(
+    r'(?=[\u3040-\u30FF\u4E00-\u9FFF]{4,20})'
+    r'(?=[\u3040-\u30FF\u4E00-\u9FFF]*[\u3040-\u30FF])'
+    r'[\u3040-\u30FF\u4E00-\u9FFF]{4,20}'
+)
+
+# Chinese text (Han + CJK punctuation / fullwidth forms), 4-20 chars.
 RE_CHINESE = re.compile(
     r'[\u4E00-\u9FFF\u3000-\u303F\uFF00-\uFFEF]{4,20}'
 )
 
-# Mixed CJK-ASCII (e.g. 菲林Store菲林多)
+# Mixed CJK-ASCII requires both a Han character and an ASCII alphanumeric.
 RE_MIXED_CJK = re.compile(
-    r'(?=[\u4E00-\u9FFF])[\u4E00-\u9FFF\u3040-\u309FA-Za-z0-9]{4,20}'
+    r'(?=[\u4E00-\u9FFF\u3040-\u309FA-Za-z0-9]{4,20})'
+    r'(?=[\u4E00-\u9FFF\u3040-\u309FA-Za-z0-9]*[\u4E00-\u9FFF])'
+    r'(?=[\u4E00-\u9FFF\u3040-\u309FA-Za-z0-9]*[A-Za-z0-9])'
+    r'[\u4E00-\u9FFF\u3040-\u309FA-Za-z0-9]{4,20}'
 )
 
 
@@ -163,45 +187,51 @@ def _giveaway_is_positive(text_lower: str) -> bool:
     return "code" in text_lower
 
 
-def signal_s2_code_patterns(text: str) -> tuple:
-    """
-    S2: Code pattern matching.
+def signal_s2_code_patterns(text: str, *, has_keyword_context: bool = False) -> tuple:
+    """Score mutually exclusive code-shape signals.
 
-    Returns (score_delta, matched_patterns) based on the types of code-like
-    strings found in the text. ⚠️ CJK patterns included — not ASCII-only!
+    A standalone ASCII token must be strong enough to pass because community
+    code lists do not always include a redemption keyword. CJK runs are much
+    less distinctive, so they only add a supporting point when S1 already
+    found an explicit redemption-code keyword.
     """
     matched = []
     score = 0
+    # URL hosts, paths, invite IDs, and query parameters are transport
+    # metadata, not redemption-code candidates.
+    shape_text = re.sub(r"(?i)\b(?:https?://|www\.)\S+", " ", text)
 
-    # ASCII PascalCase → +2
-    if RE_PASCAL_CASE.search(text):
+    # PascalCase is common in product/character names. Treat the shape as
+    # weak by itself; code-label, reward-list, or standalone-line placement
+    # supplies the final point needed for a no-keyword community code list.
+    if RE_PASCAL_CASE.search(shape_text):
         score += 2
         matched.append("pattern:ASCII_PascalCase")
+        if _RE_PASCAL_CODE_CONTEXT.search(shape_text):
+            score += 1
+            matched.append("context:ASCII_PascalCase_code_placement")
 
-    # ASCII alphanumeric → +2
-    if RE_ALPHANUMERIC.search(text):
-        score += 2
+    # Mixed-case-with-digit is a specialization of alphanumeric-with-digit;
+    # award one signal, not both for the same ordinary token.
+    if RE_MIXED_DIGITS.search(shape_text):
+        score += 3
+        matched.append("pattern:ASCII_mixed_digits")
+    elif RE_ALPHANUMERIC.search(shape_text):
+        score += 3
         matched.append("pattern:ASCII_alphanumeric")
 
-    # ASCII mixed with digits → +2
-    if RE_MIXED_DIGITS.search(text):
-        score += 2
-        matched.append("pattern:ASCII_mixed_digits")
-
-    # Japanese text → +1 (needs keyword context)
-    if RE_JAPANESE.search(text):
-        score += 1
-        matched.append("pattern:Japanese_text")
-
-    # Chinese text → +1 (needs keyword context)
-    if RE_CHINESE.search(text):
-        score += 1
-        matched.append("pattern:Chinese_text")
-
-    # Mixed CJK-ASCII → +1
-    if RE_MIXED_CJK.search(text):
-        score += 1
-        matched.append("pattern:Mixed_CJK_ASCII")
+    if has_keyword_context:
+        # These categories are intentionally exclusive to prevent a Chinese
+        # sentence collecting Japanese + Chinese + mixed points at once.
+        if RE_MIXED_CJK.search(text):
+            score += 1
+            matched.append("pattern:Mixed_CJK_ASCII")
+        elif RE_JAPANESE.search(text):
+            score += 1
+            matched.append("pattern:Japanese_text")
+        elif RE_CHINESE.search(text):
+            score += 1
+            matched.append("pattern:Chinese_text")
 
     return score, matched
 
@@ -280,7 +310,15 @@ def evaluate_all_signals(
         matched_signals: list[str]
     """
     s1_score, s1_matched = signal_s1_keywords(text)
-    s2_score, s2_matched = signal_s2_code_patterns(text)
+    has_keyword_context = any(
+        signal.startswith(("keyword_EN:", "keyword_JP:", "keyword_TW:"))
+        and not signal.endswith("_negative")
+        and signal != "keyword_EN:giveaway_positive"
+        for signal in s1_matched
+    )
+    s2_score, s2_matched = signal_s2_code_patterns(
+        text, has_keyword_context=has_keyword_context
+    )
     s3_score, s3_matched = signal_s3_structural(text, is_retweet, has_image, platform=platform)
     s4_score, s4_matched = signal_s4_known_non_code(text)
 

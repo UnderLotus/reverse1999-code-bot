@@ -1,5 +1,79 @@
 # Changelog
 
+## Unreleased
+
+## v1.5.0 — 2026-08-21
+
+### English
+
+#### Changed
+
+- All configured-source posts now go directly to source-batched LLM extraction; batches split only at the existing post/token limits.
+- Web collectors use raw-content checkpoints only. Structural source/floor normalization remains, but collector code recognition no longer controls whether content reaches the LLM.
+- Wikiru, Fandom, Pocket Tactics, and mixed-server Bahamut use source-aware semantic prompts; model/provider selection remains operator-configured.
+- Oversized source documents now use overlapping lossless chunks instead of head/tail or single-prefix truncation.
+- LLM responses use a strict JSON field/type/enum contract without deterministic code-shape, substring, language, separator, or server rewriting.
+
+#### Fixed
+
+- Tightened coarse-filter code shapes so ordinary English/CJK text, hashtags, and URL tokens no longer pass through overlapping signals; preserved digit, contextual CJK, and code-positioned PascalCase recall.
+- Added cycle-local Nitter cooldown for 429, transport failures, and 5xx responses; account pacing now runs after failures as well as successes, and an enabled single-instance setup is warned about.
+- Removed the lossy Facebook incremental cap: all visible posts after a checkpoint, including history-gap recovery, are processed before advancing. History gaps now emit a stable `facebook_history_gap` marker.
+- Clean release startup identity can now resolve from a bounded generated manifest without `.git` or manually repeated NAS build arguments.
+- Empty-cycle and empty-publish logs now distinguish source degradation and avoid duplicate queue messages.
+- LLM batches now require exact input-post coverage; lossless chunks remain resumable until every chunk succeeds and persistence records generic durable completion.
+- Vision extraction merges into text no-code rows, and trusted raw-post URLs/source authority plus image metadata survive persistence.
+- Shared Jina transport enforces its body bound while streaming and preserves Pocket Tactics freshness metadata when Jina omits article timestamps.
+- Twitter incremental collection processes every visible post newer than its checkpoint; the lossy incremental post-count cap was removed.
+- Startup now probes the configured primary and fallback models independently, records each response-format mode for the process, and avoids repeating capability 404/400 probes for every batch.
+- Fandom, Pocket Tactics, and Bahamut now keep independent Jina/direct checkpoint slots; legacy flat hashes migrate only when the observed transport is validated, and malformed checkpoint JSON fails closed.
+- Formatter cold-start health now has bounded runtime fixtures when production images exclude `tests/`, avoiding a false startup failure on an empty publish queue.
+
+#### Removed
+
+- Removed deterministic redemption-code parsers, parser completion markers, and post-LLM regex/separator repair gates.
+- Removed the lossy `FACEBOOK_INCREMENTAL_LIMIT` setting; stale deployment values are ignored.
+
+#### Upgrade notes
+
+- No new environment variable is required. Keep the existing SQLite database; schema updates and transport-slot checkpoint migration happen automatically.
+- The first successful observation on a transport without its own slot may intentionally replay that source once. Existing Jina and direct hashes are no longer compared across transports.
+- Startup performs one bounded response-format capability probe per configured primary/fallback endpoint. Models without structured-output support automatically use prompt JSON plus local contract validation.
+- The removed parser modules and deterministic post-LLM repair helpers are no longer available to out-of-repo imports.
+
+### 繁體中文
+
+#### 變更
+
+- 所有已設定來源的貼文都直接進入依來源 batching 的 LLM extraction；只在既有篇數或 token 上限拆 batch。
+- Web collector 只以原始內容 checkpoint 判斷是否有變更；保留來源／樓層結構正規化，但不再用 collector code recognition 決定內容能否進 LLM。
+- Wikiru、Fandom、Pocket Tactics 與 mixed-server Bahamut 使用 source-aware semantic prompt；模型與 provider 仍完全由 operator 設定。
+- 超長來源文件改用具重疊且不漏內容的 chunk，不再只保留頭尾或單一前綴。
+- LLM response 僅套用嚴格 JSON 欄位／型別／enum contract，不再 deterministic 重寫 code shape、substring、語言、separator 或 server。
+
+#### 修正
+
+- 收緊 coarse filter code shape，普通英文／CJK、hashtag 與 URL token 不再因重疊 signal 通過，同時保留數字碼、具兌換 context 的 CJK code 與 code-positioned PascalCase recall。
+- Nitter 對 429、transport failure 與 5xx 加入 cycle-local cooldown；失敗 account 之間也會 pacing，啟用但未設定 fallback 時會警告。
+- 移除會漏文的 Facebook incremental cap；checkpoint 後及 history-gap recovery 的所有可見貼文都會在 checkpoint 推進前處理，並記錄穩定 `facebook_history_gap` marker。
+- Clean release startup identity 可從 bounded generated manifest 解析，不需要 `.git` 或每次在 NAS 重填 build arguments。
+- Empty cycle 與 empty publish log 現在會區分 source degradation，且不再重複 queue 訊息。
+- Startup 會分別探測目前設定的 primary 與 fallback model，於 process 內記錄各自的 response-format mode，不再每個 batch 重複送出 capability 404/400 probe。
+- Fandom、Pocket Tactics 與 Bahamut 分別保存 Jina/direct checkpoint slot；舊 flat hash 只綁定第一次驗證成功的 transport，malformed checkpoint JSON 會 fail closed。
+- Production image 排除 `tests/` 時，formatter cold-start health 改用 bounded runtime fixture，避免 publish queue 為空時誤報 startup failure。
+
+#### 移除
+
+- 移除 deterministic 兌換碼 parsers、parser completion markers，以及 LLM 後的 regex／separator repair gates。
+- 移除會造成漏文的 `FACEBOOK_INCREMENTAL_LIMIT`；既有部署中的殘留值會被忽略。
+
+#### 升級注意事項
+
+- 不需要新增環境變數。保留既有 SQLite database；schema 更新與 transport-slot checkpoint migration 會自動執行。
+- 尚未建立獨立 slot 的 transport，第一次成功觀察時可能刻意重跑該來源一次；Jina 與 direct hash 不再跨 transport 比較。
+- Startup 會對 primary／fallback endpoint 各執行一次 bounded response-format capability probe；不支援 structured output 的模型會自動使用 prompt JSON 與本地 contract validation。
+- 已移除的 parser modules 與 deterministic post-LLM repair helpers 不再提供給 repo 外部 import。
+
 ## v1.4.0 — 2026-08-18
 
 ### English

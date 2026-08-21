@@ -1,97 +1,11 @@
-"""
-R1999 Code Bot v2 — Fandom GL ``Promotional_Code`` collector.
+"""Fandom GL Promotional Code page collector.
 
-Collects the Fandom wiki page at
-``https://reverse1999.fandom.com/wiki/Promotional_Code`` and emits
-one synthetic ``raw_posts`` row per fetch cycle. The deterministic
-parser (``collectors.fandom_parser.parse_fandom_page``) is the
-PRIMARY extractor — the LLM is only consulted when the parser
-returns zero active rows.
-
-Per ``docs/research_v1_improvements.md`` §主題 3 §6, the source label
-for the public ``Sources:`` footer is ``GL-Fandom`` (closed
-vocabulary; see ``collectors.source_labels``).
-
-Per the task body contract:
-
-  > 有 collector/parser 測試覆蓋 Fandom GL fixture，能區分 active/current
-  > 與 expired，過期碼不進 publish queue 或不標為可發布。
-
-The collector therefore surfaces two counts on the synthetic post:
-
-  * ``_fandom_active_rows`` — number of currently-valid code rows.
-  * ``_fandom_expired_rows`` — number of expired code rows.
-
-Both are exposed via the same ``post`` dict the pipeline reads, so
-the storage layer / formatter can refuse to publish expired rows.
-The deterministic parser keeps expired rows in its output for audit
-purposes; ``to_extraction_results(..., include_expired=False)``
-filters them out at the publish boundary.
-
-Transport (t_b2c7f688 P0 + P1a + P1b)
---------------------------------------
-The desktop page URL is rate-limited / Cloudflare-challenged (HTTP
-403). As of t_b2c7f688 the collector fetches the page via the
-MediaWiki ``action=parse`` API endpoint (``config.FANDOM_GL_API_URL``)
-and feeds ``parse.text['*']`` (the rendered page HTML) into the
-existing ``parse_fandom_page`` parser. The desktop URL is kept as a
-fallback — when the API call returns non-2xx or the JSON is
-malformed, the collector falls back to fetching the desktop URL
-with the same parser. The desktop path is best-effort: a Cloudflare
-403 on the desktop page is treated as a hard fail because we do not
-expect it to be stable.
-
-The fetch layer also gets:
-
-  * **Retry + backoff** (``P1a``): transient network errors
-    (``ConnectionError`` / ``ReadTimeout`` / ``RemoteDisconnected``)
-    are retried up to ``config.WEB_COLLECTOR_RETRY_MAX_ATTEMPTS``
-    times with the ``(3s, 6s, 9s)`` backoff schedule. All non-2xx
-    HTTP responses (including 429 / 5xx) are treated as permanent
-    failures and propagate immediately — they are caught by the
-    desktop-URL fallback below, not retried.
-    404, malformed JSON, parser errors) propagate immediately.
-  * **Stale-keep-alive fix** (``P1b``): every fetch opens a fresh
-    ``requests.Session`` and forces ``Connection: close``. With the
-    6-hour cycle, a long-lived pooled connection has a high chance
-    of being silently closed by an upstream gateway or NAT between
-    cycles — reusing it yields ``RemoteDisconnected`` on the next
-    cycle. Trading a few milliseconds of TCP handshake for
-    predictable behaviour every cycle is the right call.
-
-Post shape
-----------
-``fetch_recent_posts`` returns the same dict shape every other
-collector returns so downstream ``main.py`` Step 3 / Step 4 paths
-accept it without translation:
-
-    {
-      "id": "fandom_gl_<sha256[:12]>",
-      "text": <full HTML / body text>,
-      "content_sha256": <sha256 of text>,
-      "created_at": <ISO UTC of fetch>,
-      "has_image": False,
-      "is_retweet": False,
-      "url": <canonical Fandom page URL>,
-      "account": "Fandom_GL",
-      "server": "GL",
-      "platform": "fandom_gl",
-      "media_urls": [],
-      "source_parent_hash": <sha256 of full HTML>,
-      # P2-A bounded observability — same shape as Bahamut / Wikiru.
-      "raw_payload_sha256": <sha256 of full HTML>,
-      "raw_payload_excerpt": <first RAW_PAYLOAD_EXCERPT_MAX_CHARS of text>,
-      "raw_source_kind": "fandom_gl_html",
-      # t_89f6418c contract: parser row counts are surfaced so main.py
-      # Step 5 / Step 6 can decide whether to LLM-fallback and whether
-      # to suppress expired rows.
-      "_fandom_active_rows": <int>,
-      "_fandom_expired_rows": <int>,
-    }
+The MediaWiki API remains the primary transport with desktop HTML fallback.
+Changed raw HTML is emitted in full; code and expiry decisions belong only to
+``LLMFineFilter``.
 """
 
 import hashlib
-import json
 import logging
 from datetime import datetime, timezone
 from typing import Optional
@@ -99,72 +13,23 @@ from typing import Optional
 import requests
 
 import config
-from collectors import fandom_parser
-from collectors.retry import (
-    TRANSIENT_EXCEPTIONS,
-    fetch_with_retry,
+from collectors.jina_reader import (
+    JinaReaderError,
+    fetch_jina_markdown,
+    html_to_readable_text,
+)
+from collectors.retry import fetch_with_retry
+from storage.checkpoints import (
+    build_transport_checkpoint_update,
+    is_transport_checkpoint_v2,
+    transport_checkpoint_slot,
 )
 
 logger = logging.getLogger(__name__)
 
 
-# Key on the ``checkpoint`` dict used by ``fetch_recent_posts`` for the
-# emit-gating decision. Distinct from ``last_seen_text_sha256`` (the
-# raw-API/desktop-HTML parent sha, kept as a raw-observability /
-# migration alias) so non-code-area noise (Fandom ads, side nav,
-# footer chrome, recent-edits panels) does NOT trigger re-emission.
-# Only changes to the publishable code row set advance this key.
-_CODE_PAYLOAD_SHA_KEY = "last_seen_code_payload_sha256"
+# Raw HTML checkpoint key.
 _RAW_PARENT_SHA_KEY = "last_seen_text_sha256"
-
-
-def _canonical_code_payload_sha256(rows: list[dict]) -> str:
-    """Hash the deterministic-parser's publishable row set into a
-    stable payload sha.
-
-    Only **active / publishable** rows contribute to the hash — rows
-    whose ``status`` is ``"expired"`` are excluded. This is the
-    Fandom-specific invariant called out in the Phase 2 task body:
-
-      > expired row 的狀態變化若不影響 publishable code set，不能洗版
-
-    The wiki edits that flip a row from ``active`` to ``expired``
-    after the expiry date pass MUST NOT re-emit the synthetic post,
-    because no new code is going to the publish queue — the
-    formatter / storage layer already drops expired rows at the
-    publish boundary (see ``to_extraction_results(include_expired=
-    False)``).
-
-    The row list is sorted by ``code`` so non-code-area edits that
-    re-order rows in the underlying HTML still hash identically.
-    ``ensure_ascii=False`` keeps any non-ASCII reward / expiry text
-    readable in the JSON envelope so encoding drift surfaces as a
-    hash mismatch rather than a silent diff.
-
-    Args:
-        rows: Output of ``fandom_parser.parse_fandom_page``.
-
-    Returns:
-        Hex sha256 of the canonical active-row-set JSON.
-    """
-    publishable = [
-        r for r in rows if (r.get("status") or "active") != "expired"
-    ]
-    if not publishable:
-        return _text_sha256(json.dumps([], sort_keys=True, ensure_ascii=False))
-    canonical = [
-        {
-            "code": r.get("code", ""),
-            "server": r.get("server", ""),
-            "reward_description": r.get("reward_description", "") or "",
-            "expiry_hint": r.get("expiry_hint", "") or "",
-            "expiry_format": r.get("expiry_format", "") or "",
-        }
-        for r in sorted(publishable, key=lambda x: x.get("code", ""))
-    ]
-    return _text_sha256(
-        json.dumps(canonical, sort_keys=True, ensure_ascii=False)
-    )
 
 
 # Rotating user-agents to reduce chance of being blocked.
@@ -224,8 +89,7 @@ def _build_synthetic_post(
     parent_html: str,
     text: str,
     page_url: str,
-    active_rows: int,
-    expired_rows: int,
+    raw_source_kind: str,
 ) -> dict:
     parent_sha = _text_sha256(parent_html)
     text_sha = _text_sha256(text)
@@ -245,25 +109,8 @@ def _build_synthetic_post(
         # P2-A bounded observability
         "raw_payload_sha256": parent_sha,
         "raw_payload_excerpt": text[: config.RAW_PAYLOAD_EXCERPT_MAX_CHARS],
-        "raw_source_kind": "fandom_gl_html",
-        # t_89f6418c contract: row counts surfaced to main.py
-        "_fandom_active_rows": active_rows,
-        "_fandom_expired_rows": expired_rows,
+        "raw_source_kind": raw_source_kind,
     }
-
-
-def parse_page(html: str, page_url: str) -> list[dict]:
-    """Public parser entry point — thin wrapper used by tests."""
-    return fandom_parser.parse_fandom_page(html, source_url=page_url)
-
-
-def to_extraction_results(
-    rows: list[dict], post: dict, *, include_expired: bool = False
-) -> list[dict]:
-    """Public shim — see ``collectors.fandom_parser.to_extraction_results``."""
-    return fandom_parser.to_extraction_results(
-        rows, post, include_expired=include_expired
-    )
 
 
 def _parse_api_response(payload: dict, fallback_url: str) -> str:
@@ -398,165 +245,81 @@ class FandomCollector:
             )
             return self._fetch_desktop_html()
 
+    def _fetch_source(self) -> tuple[str, str]:
+        try:
+            return (
+                fetch_jina_markdown(
+                    self._page_url,
+                    timeout=self._timeout,
+                    label="fandom_gl_jina",
+                ),
+                "fandom_gl_jina_markdown",
+            )
+        except (requests.RequestException, JinaReaderError) as exc:
+            logger.warning(
+                "Fandom Jina fetch failed (%s: %s); falling back to direct transport",
+                type(exc).__name__,
+                exc,
+            )
+            return html_to_readable_text(self._fetch_html()), "fandom_gl_direct_text"
+
     # ── Public contract ─────────────────────────────────────────────────────
 
     def fetch_recent_posts(
         self, checkpoint: Optional[dict] = None
     ) -> tuple[list[dict], Optional[dict]]:
-        """Fetch the Fandom GL Promotional Code page.
+        """Emit the full page whenever its raw HTML changes.
 
-        t_2885a60d — the emit-gating key is now the **canonical
-        active-row-payload sha**, NOT the raw-API/desktop-HTML parent
-        sha. Non-code-area noise (Fandom ads, side nav, footer,
-        recent-edits panels) updates the raw parent sha but does NOT
-        change the publishable code row set, so it no longer re-emits
-        the synthetic post and forces a useless LLM cycle.
-
-        Fandom-specific: rows whose ``status`` is ``"expired"`` are
-        excluded from the canonical hash so an expiry-date pass that
-        flips an active row to expired (or adds new expired rows) does
-        NOT re-emit — expired rows never reach the publish queue
-        anyway.
-
-        Args:
-            checkpoint: Optional checkpoint dict. May carry either or
-                both of:
-                  * ``last_seen_code_payload_sha256`` — the new emit
-                    gate (canonical active-row-set hash).
-                  * ``last_seen_text_sha256`` — the raw-API/desktop
-                    parent sha (kept as a raw-observability /
-                    migration alias; no longer gates emission).
-                On a checkpoint match the method returns
-                ``([], None)`` so the cycle skips the LLM step.
-
-        Returns:
-            ``(posts, checkpoint_update)`` tuple. ``posts`` is a
-            single-element list when the canonical active-row payload
-            changed; ``[]`` when nothing changed.
-
-            ``checkpoint_update`` carries BOTH
-            ``last_seen_code_payload_sha256`` (the new emit gate) AND
-            ``last_seen_text_sha256`` (the raw parent sha — kept for
-            observability and migration) plus ``last_seen_url`` /
-            ``last_seen_text_snippet`` / etc.
-
-            The synthetic post always carries
-            ``_fandom_active_rows`` / ``_fandom_expired_rows`` so
-            downstream pipeline stages can refuse to publish expired
-            codes.
+        Collection performs transport validation and raw change detection only.
+        Code identification and active/expired decisions belong exclusively to
+        ``LLMFineFilter``.
         """
-        html = self._fetch_html()
-        parent_sha = _text_sha256(html)
-
-        # Run the deterministic parser FIRST so the emit gate reflects
-        # the canonical row set (not the raw API / desktop HTML).
-        # The empty-active-row canonical hash is distinct from any
-        # non-empty one, so a page that loses its active table IS
-        # detected as a payload change and re-emitted.
-        rows = fandom_parser.parse_fandom_page(
-            html, source_url=self._page_url
-        )
-        active_rows = sum(1 for r in rows if r.get("status") != "expired")
-        expired_rows = sum(1 for r in rows if r.get("status") == "expired")
-        code_payload_sha = _canonical_code_payload_sha256(rows)
-
-        # Migration path (Phase 2 / t_d9bb57bd):
-        #
-        # A checkpoint written before t_2885a60d carries ONLY
-        # ``last_seen_text_sha256``. We can't compare the current
-        # canonical active-row payload sha against a baseline we
-        # don't have, so the only safe options are:
-        #
-        #   * suppress if the raw parent sha matches (the easy
-        #     case — a quiet page that didn't change at all);
-        #   * suppress on a raw mismatch AND absorb the current
-        #     canonical sha into the checkpoint so the NEXT cycle
-        #     has a real baseline to compare against.
-        #
-        # Emitting on a raw mismatch was the legacy behaviour, but
-        # it lets a non-code-area noise change (Fandom ads, side
-        # nav, footer chrome, recent-edits panels) cause the
-        # collector to ship a synthetic post whose publishable
-        # active-row set may be entirely unchanged from the
-        # historical baseline — which is exactly the public-publish
-        # wash the audit (t_d9bb57bd) flags.
-        #
-        # Trade-off (explicit, per task body 方案 1): on the
-        # migration cycle, any between-deploy codes are absorbed
-        # into the baseline and will only surface on the cycle
-        # AFTER the migration. Avoiding the wash wins.
-        if checkpoint:
-            prior_code_sha = checkpoint.get(_CODE_PAYLOAD_SHA_KEY)
-            prior_raw_sha = checkpoint.get(_RAW_PARENT_SHA_KEY)
-            if prior_code_sha:
-                # Phase 2 path: canonical active-row sha is the
-                # emit gate.
-                if prior_code_sha == code_payload_sha:
-                    logger.info(
-                        "Fandom GL code payload unchanged; sha=%s",
-                        code_payload_sha[:12],
-                    )
-                    return [], None
-            elif prior_raw_sha is not None:
-                # Legacy raw-only migration path. Two sub-cases:
-                if prior_raw_sha == parent_sha:
-                    # Raw parent unchanged → safe suppress.
-                    logger.info(
-                        "Fandom GL legacy raw-parent sha matches; "
-                        "suppressing emit (migration path); sha=%s",
-                        parent_sha[:12],
-                    )
-                    return [], None
-                # Raw parent changed AND no canonical baseline
-                # exists. Suppress the emit AND persist the
-                # current canonical sha so subsequent cycles
-                # gate on the canonical key. Returning a
-                # checkpoint_update (rather than ``None``) is what
-                # makes main.py advance the cursor — without it,
-                # the legacy checkpoint would never migrate.
+        if isinstance(checkpoint, dict) and checkpoint.get("_transport_checkpoint_corrupted"):
+            raise ValueError(
+                "Fandom checkpoint corrupted: "
+                + str(checkpoint.get("_transport_checkpoint_reason"))
+            )
+        content, source_kind = self._fetch_source()
+        transport = "jina" if "jina" in source_kind else "direct"
+        parent_sha = _text_sha256(content)
+        slot = {
+            "last_seen_text_sha256": parent_sha,
+            "raw_source_kind": source_kind,
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "last_seen_url": self._page_url,
+            "last_seen_text_snippet": content[: config.CHECKPOINT_SNIPPET_MAX_CHARS],
+        }
+        prior_slot = transport_checkpoint_slot(checkpoint, transport)
+        prior_sha = (prior_slot or {}).get(_RAW_PARENT_SHA_KEY)
+        update = build_transport_checkpoint_update(checkpoint, transport, slot)
+        if prior_sha == parent_sha:
+            if not is_transport_checkpoint_v2(checkpoint):
                 logger.info(
-                    "Fandom GL legacy raw-only checkpoint with raw mismatch; "
-                    "absorbing into baseline (migration), no emit; "
-                    "raw=%s->%s code_payload_sha=%s",
-                    prior_raw_sha[:12], parent_sha[:12],
-                    code_payload_sha[:12],
+                    "Fandom GL transport=%s slot=migration-equal sha=%s",
+                    transport, parent_sha[:12],
                 )
-                return [], {
-                    "last_seen_code_payload_sha256": code_payload_sha,
-                    "last_seen_text_sha256": parent_sha,
-                    "last_seen_url": self._page_url,
-                    "last_seen_text_snippet":
-                        html[: config.CHECKPOINT_SNIPPET_MAX_CHARS],
-                }
+                return [], update
+            logger.info(
+                "Fandom GL transport=%s slot=hit unchanged sha=%s",
+                transport, parent_sha[:12],
+            )
+            return [], None
 
         post = _build_synthetic_post(
-            parent_html=html,
-            text=html,
+            parent_html=content,
+            text=content,
             page_url=self._page_url,
-            active_rows=active_rows,
-            expired_rows=expired_rows,
+            raw_source_kind=source_kind,
         )
-
-        checkpoint_update = {
-            # New emit gate (Phase 2 / t_2885a60d).
-            "last_seen_code_payload_sha256": code_payload_sha,
-            # Raw parent sha — kept as observability / migration alias.
-            "last_seen_text_sha256": parent_sha,
-            "last_seen_url": self._page_url,
-            "last_seen_text_snippet": html[: config.CHECKPOINT_SNIPPET_MAX_CHARS],
-        }
         logger.info(
-            "Fandom GL page changed: raw_parent_sha=%s code_payload_sha=%s active=%d expired=%d",
-            parent_sha[:12], code_payload_sha[:12], active_rows, expired_rows,
+            "Fandom GL transport=%s slot=%s sha=%s",
+            transport, "miss" if prior_slot is None else "changed", parent_sha[:12],
         )
-        return [post], checkpoint_update
-
+        return [post], update
 
 __all__ = [
     "FandomCollector",
     "FANDOM_GL_PAGE_URL",
     "FANDOM_GL_API_URL",
     "FANDOM_GL_ACCOUNT",
-    "parse_page",
-    "to_extraction_results",
 ]

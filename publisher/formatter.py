@@ -606,6 +606,20 @@ _FIXTURE_SERVER_MAP = {
     "en": "EN",
 }
 
+_TEST_HEALTH_FIXTURE_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "tests" / "fixtures" / "test_fixtures.json"
+)
+
+# Production images intentionally exclude ``tests/``. These bounded, known
+# public codes keep the formatter smoke check meaningful in that packaging
+# mode without coupling runtime health to test artifacts.
+_BUILTIN_HEALTH_FIXTURES = {
+    "TW": ("T7DY9VEF", "MJVWJD3T", "貓貓警官梁月"),
+    "JP": ("RWZW7AM", "1999GIFT"),
+    "GL": ("1999GIFT", "5YRBRF9", "GACHAGAMING1999"),
+}
+
 
 def _load_health_check_codes(server: str, n: int = _HEALTH_CHECK_TARGET_N):
     """
@@ -665,10 +679,7 @@ def _load_health_check_codes(server: str, n: int = _HEALTH_CHECK_TARGET_N):
         return db_matched[:n], "db"
 
     # ── 2. Try fixture file ────────────────────────────────────────────────
-    fixture_path = (
-        Path(__file__).resolve().parent.parent
-        / "tests" / "fixtures" / "test_fixtures.json"
-    )
+    fixture_path = _TEST_HEALTH_FIXTURE_PATH
     if fixture_path.exists():
         try:
             data = json.loads(fixture_path.read_text(encoding="utf-8"))
@@ -711,6 +722,21 @@ def _load_health_check_codes(server: str, n: int = _HEALTH_CHECK_TARGET_N):
                 return matched, "fixture"
         except (json.JSONDecodeError, OSError):
             pass
+    else:
+        builtin = [
+            {
+                "code": code,
+                "server": server_u,
+                "reward_description": None,
+                "expiry_hint": None,
+                "source_url": None,
+                "post_url": None,
+                "code_in_image": False,
+            }
+            for code in _BUILTIN_HEALTH_FIXTURES.get(server_u, ())[:n]
+        ]
+        if builtin:
+            return builtin, "fixture"
 
     # ── 3. Fallback: take any DB row regardless of server ──────────────────
     # This keeps the test meaningful even if the requested server has no
