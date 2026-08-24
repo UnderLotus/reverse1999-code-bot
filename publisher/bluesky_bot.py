@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import UTC, datetime
 
 from atproto import Client
 from atproto.exceptions import AtProtocolError
@@ -29,6 +30,19 @@ from storage import db
 logger = logging.getLogger(__name__)
 
 RESPONSE_EXCERPT_MAX_CHARS = 500
+
+
+def _parse_db_timestamp(raw: object) -> float | None:
+    """Parse a SQLite timestamp (CURRENT_TIMESTAMP UTC or ISO string) to epoch."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip().replace(" ", "T")
+    if text.endswith("Z"):
+        text = text[:-1]
+    try:
+        return datetime.fromisoformat(text).replace(tzinfo=UTC).timestamp()
+    except ValueError:
+        return None
 
 
 class ConfigurationError(Exception):
@@ -135,23 +149,43 @@ class BlueskyPublisher:
         """
         Check whether we're allowed to publish now based on rate limits.
 
-        In dry-run mode this always returns True so that logging is not blocked;
-        actual publishing is controlled by publish_new_codes returning 0.
+        Source of truth is the durable ``publish_attempts`` table, NOT
+        process memory:
+
+          * min-interval compares against the latest live success row
+            (``status='success'`` with a ``provider_post_id``), so a
+            container restart can no longer skip the check for the first
+            post. ``self._last_post_time`` is only a fallback cache used
+            when the DB has no success rows yet.
+          * the hourly limit counts DISTINCT ``provider_post_id`` values,
+            so a composite batch covering N codes counts as ONE post
+            (the previous extracted_codes-based counter counted N).
+
+        In dry-run mode this always returns True so that logging is not
+        blocked; actual publishing is controlled by publish_new_codes /
+        publish_batch returning 0.
         """
-        if not self._last_post_time:
+        if config.PUBLISH_DRY_RUN:
             return True
 
-        elapsed = time.time() - self._last_post_time
-        if elapsed < config.PUBLISH_MIN_INTERVAL_SECONDS:
-            logger.debug(
-                "Min interval not met: %.0f s remaining",
-                config.PUBLISH_MIN_INTERVAL_SECONDS - elapsed,
-            )
-            return False
+        last_ts = _parse_db_timestamp(db.latest_live_success_time())
+        if last_ts is None and self._last_post_time:
+            last_ts = self._last_post_time
 
-        recent_count = db.get_published_codes_count_since(since_minutes=60)
+        if last_ts:
+            elapsed = time.time() - last_ts
+            if elapsed < config.PUBLISH_MIN_INTERVAL_SECONDS:
+                logger.debug(
+                    "Min interval not met: %.0f s remaining",
+                    config.PUBLISH_MIN_INTERVAL_SECONDS - elapsed,
+                )
+                return False
+
+        recent_count = db.count_recent_live_posts(since_minutes=60)
         if recent_count >= config.PUBLISH_MAX_PER_HOUR:
-            logger.info("Hourly limit reached: %d published in last hour", recent_count)
+            logger.info(
+                "Hourly limit reached: %d live post(s) in last hour", recent_count
+            )
             return False
 
         return True

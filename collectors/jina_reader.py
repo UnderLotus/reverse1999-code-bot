@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import requests
 
 import config
@@ -105,6 +107,33 @@ def fetch_jina_markdown(
     return fetch_with_retry(attempt, label=label)
 
 
+_MARKDOWN_HEADING_MARKER = "markdown content:"
+
+
+def extract_markdown_body(raw_response: str) -> str:
+    """Strip the Jina Reader envelope and return the stable markdown body.
+
+    Change detection must hash semantics, not the transport envelope: Jina
+    responses carry volatile metadata (Title / URL Source ordering, cache
+    hints, blank-line jitter) above the "Markdown Content:" heading that
+    has nothing to do with the page content. Collectors hash this
+    normalized body for change detection and keep hashing the FULL raw
+    response separately for audit (raw_payload_sha256).
+
+    Input without the marker (e.g. direct-transport readable text) is still
+    newline-normalized so both transports produce comparable bodies.
+    """
+    lowered = raw_response.casefold()
+    idx = lowered.find(_MARKDOWN_HEADING_MARKER)
+    if idx != -1:
+        line_end = raw_response.find("\n", idx)
+        raw_response = raw_response[line_end + 1:] if line_end != -1 else ""
+    body = raw_response.replace("\r\n", "\n").replace("\r", "\n")
+    # Collapse blank-line runs: cosmetic spacing jitter must not flip hashes.
+    body = re.sub(r"\n{3,}", "\n\n", body)
+    return body.strip()
+
+
 def html_to_readable_text(html: str) -> str:
     """Convert fallback HTML to source-order readable text without code parsing."""
     from bs4 import BeautifulSoup
@@ -117,6 +146,7 @@ def html_to_readable_text(html: str) -> str:
 
 __all__ = [
     "JinaReaderError",
+    "extract_markdown_body",
     "fetch_jina_markdown",
     "html_to_readable_text",
 ]

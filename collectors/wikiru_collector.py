@@ -1,6 +1,7 @@
 """Wikiru JP page collector.
 
-The collector fetches the full source page, emits it when the raw HTML changes,
+The collector fetches the full source page, emits it when the semantic page
+body changes (envelope-free hash; see ``jina_reader.extract_markdown_body``),
 and leaves every redemption-code decision to ``LLMFineFilter``.
 """
 
@@ -13,6 +14,7 @@ import requests
 import config
 from collectors.jina_reader import (
     JinaReaderError,
+    extract_markdown_body,
     fetch_jina_markdown,
     html_to_readable_text,
 )
@@ -176,17 +178,45 @@ class WikiruCollector:
     def fetch_recent_posts(
         self, checkpoint: dict | None = None
     ) -> tuple[list[dict], dict | None]:
-        """Emit the full page whenever its raw HTML changes.
+        """Emit the full page whenever its semantic body changes.
 
-        Collection performs transport validation and raw change detection only.
+        Collection performs transport validation and envelope-free change
+        detection only; volatile Jina metadata alone never triggers an emit.
         Code identification belongs exclusively to ``LLMFineFilter``.
         """
         content, source_kind = self._fetch_source()
-        parent_sha = _text_sha256(content)
-        prior_sha = (checkpoint or {}).get(_RAW_PARENT_SHA_KEY)
-        if prior_sha == parent_sha:
-            logger.info("Wikiru JP page unchanged; sha=%s", parent_sha[:12])
+        raw_sha = _text_sha256(content)
+        # Semantic change detection: hash the envelope-free body so volatile
+        # Jina metadata (Title / URL Source churn, blank-line jitter) can no
+        # longer masquerade as a page change every cycle. The raw sha is kept
+        # for audit (checkpoint alias + raw_payload observability).
+        semantic_sha = _text_sha256(extract_markdown_body(content))
+        prior_semantic = (checkpoint or {}).get("last_seen_code_payload_sha256")
+        prior_legacy = (checkpoint or {}).get(_RAW_PARENT_SHA_KEY)
+        if semantic_sha == prior_semantic or (
+            prior_semantic is None and prior_legacy == semantic_sha
+        ):
+            logger.info(
+                "Wikiru JP page unchanged; semantic_sha=%s", semantic_sha[:12]
+            )
             return [], None
+        if prior_semantic is None and prior_legacy == raw_sha:
+            # One-time migration: a pre-semantic checkpoint stores the FULL
+            # raw-response sha. When the raw snapshot is byte-identical, the
+            # page cannot have changed — adopt the semantic gate silently by
+            # persisting a checkpoint-only update (no post, no LLM work).
+            logger.info(
+                "Wikiru JP legacy raw-sha checkpoint migrated to "
+                "semantic_sha=%s; page unchanged", semantic_sha[:12]
+            )
+            return [], {
+                "last_seen_code_payload_sha256": semantic_sha,
+                "last_seen_text_sha256": raw_sha,
+                "last_seen_url": self._page_url,
+                "last_seen_text_snippet": extract_markdown_body(content)[
+                    : config.CHECKPOINT_SNIPPET_MAX_CHARS
+                ],
+            }
 
         post = _build_synthetic_post(
             parent_html=content,
@@ -195,11 +225,20 @@ class WikiruCollector:
             raw_source_kind=source_kind,
         )
         checkpoint_update = {
-            "last_seen_text_sha256": parent_sha,
+            # Canonical emit gate (matches Bahamut's content-hash checkpoint:
+            # _save_content_hash_checkpoint promotes this key to cursor_value).
+            "last_seen_code_payload_sha256": semantic_sha,
+            # Raw response sha retained as the audit alias.
+            "last_seen_text_sha256": raw_sha,
             "last_seen_url": self._page_url,
-            "last_seen_text_snippet": content[: config.CHECKPOINT_SNIPPET_MAX_CHARS],
+            "last_seen_text_snippet": extract_markdown_body(content)[
+                : config.CHECKPOINT_SNIPPET_MAX_CHARS
+            ],
         }
-        logger.info("Wikiru JP raw page changed: sha=%s", parent_sha[:12])
+        logger.info(
+            "Wikiru JP page changed: raw_sha=%s semantic_sha=%s",
+            raw_sha[:12], semantic_sha[:12],
+        )
         return [post], checkpoint_update
 
 __all__ = [

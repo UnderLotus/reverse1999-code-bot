@@ -17,6 +17,7 @@ import requests
 import config
 from collectors.jina_reader import (
     JinaReaderError,
+    extract_markdown_body,
     fetch_jina_markdown,
     html_to_readable_text,
 )
@@ -197,7 +198,11 @@ class PocketTacticsCollector:
             )
         content, source_kind, new_freshness = self._fetch_source()
         transport = "jina" if "jina" in source_kind else "direct"
-        body_sha = _text_sha256(content)
+        raw_sha = _text_sha256(content)
+        # Semantic change detection (see wikiru_collector): hash the
+        # envelope-free body so volatile Jina metadata cannot flip the slot
+        # every cycle while article_modified_time stays frozen.
+        body_sha = _text_sha256(extract_markdown_body(content))
         prior_slot = transport_checkpoint_slot(checkpoint, transport)
         prior_sha = (prior_slot or {}).get("last_seen_text_sha256")
         compact_text = re.sub(r"\s+", " ", content).strip()
@@ -214,6 +219,7 @@ class PocketTacticsCollector:
         effective_freshness = new_freshness or old_freshness
         slot = {
             "last_seen_text_sha256": body_sha,
+            "last_seen_raw_sha256": raw_sha,
             "last_seen_article_modified_time": effective_freshness,
             "raw_source_kind": source_kind,
             "observed_at": datetime.now(UTC).isoformat(),
@@ -235,6 +241,21 @@ class PocketTacticsCollector:
                 transport, body_sha[:12],
             )
             return [], None
+        if (
+            (prior_slot or {}).get("last_seen_raw_sha256") is None
+            and prior_sha == raw_sha
+        ):
+            # One-time migration: pre-semantic slots (and legacy flat
+            # checkpoints) store the FULL raw-response sha. When the raw
+            # snapshot is byte-identical the page cannot have changed —
+            # adopt the semantic gate silently via a checkpoint-only
+            # update (no post, no LLM work).
+            logger.info(
+                "Pocket Tactics transport=%s legacy raw-sha checkpoint "
+                "migrated to semantic sha=%s; page unchanged",
+                transport, body_sha[:12],
+            )
+            return [], checkpoint_update
 
         post = {
             "id": f"pt_{body_sha[:16]}",
@@ -251,7 +272,7 @@ class PocketTacticsCollector:
             "source_parent_hash": body_sha,
             "content_sha256": body_sha,
             "_pockettactics_article_modified_time": effective_freshness,
-            "raw_payload_sha256": body_sha,
+            "raw_payload_sha256": raw_sha,
             "raw_payload_excerpt": compact_text[: config.RAW_PAYLOAD_EXCERPT_MAX_CHARS],
             "raw_source_kind": source_kind,
         }

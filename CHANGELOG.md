@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## v1.5.2 — 2026-08-24
+
+### English
+
+#### Changed
+
+- Wikiru JP and Pocket Tactics GL change detection now hashes an envelope-free semantic body instead of the full Jina response (`jina_reader.extract_markdown_body`). Volatile Jina envelope metadata no longer triggers an emit + LLM extraction on unchanged pages. The raw-response sha is still recorded for audit.
+- Bluesky rate limiting now reads the durable `publish_attempts` table instead of process memory: the min-interval check uses the latest live success row, and the hourly limit counts distinct `provider_post_id` values.
+- Fandom GL now uses the MediaWiki API with desktop HTML fallback only. The Jina Reader leg was removed — production logs showed `jina_challenge_response` on nearly every cycle while the API kept succeeding.
+
+#### Fixed
+
+- A container restart no longer skips rate-limit checks for the first post.
+- Composite batches covering N codes now count as ONE post toward the hourly limit instead of N.
+- Legacy raw-sha checkpoints (Wikiru / PocketTactics) migrate to the semantic gate silently when the stored raw snapshot is byte-identical — no one-time false emit after upgrade.
+
+#### Upgrade notes
+
+- First cycle after upgrading: legacy checkpoints are migrated automatically; no operator action needed. Deployments that intend to disable X/Twitter must set `ENABLE_TWITTER=false` in their environment.
+
+### 繁體中文
+
+#### 變更
+
+- Wikiru JP 與 Pocket Tactics GL 的 change detection 改為對「剝除 Jina envelope 的語意正文」做 hash（共用 `jina_reader.extract_markdown_body`），不再雜湊整份 Jina response。envelope metadata 波動不會再在頁面未變時觸發 emit 與 LLM 抽取；raw response sha 仍保留供稽核。
+- Bluesky rate limit 改以持久的 `publish_attempts` 表為準，不再依賴 process memory：min-interval 取最近一筆 live success；hourly limit 以不同 `provider_post_id` 計數。
+- Fandom GL 改為僅使用 MediaWiki API 搭配 desktop HTML fallback。Jina Reader leg 已移除——production log 幾乎每個 cycle 都是 `jina_challenge_response`，而 API 一直正常。
+
+#### 修正
+
+- 容器重啟後，第一篇發文不再繞過 rate-limit 檢查。
+- 涵蓋 N 個 code 的 composite batch 現在對 hourly limit 只算 1 篇 post，而非 N 篇。
+- 舊版 raw-sha checkpoint（Wikiru / PocketTactics）在儲存的 raw 快照完全一致時會靜默遷移到 semantic gate——升級後不會多發一次誤判。
+
+#### 升級注意
+
+- 升級後第一個 cycle 會自動遷移舊 checkpoint，不需操作。要停用 X/Twitter 的部署請在環境變數設定 `ENABLE_TWITTER=false`。
+
 ## v1.5.1 — 2026-08-21
 
 ### English

@@ -1969,6 +1969,51 @@ def get_published_codes_count_since(since_minutes: int = 60) -> int:
     return count
 
 
+def count_recent_live_posts(since_minutes: int = 60) -> int:
+    """Count DISTINCT live Bluesky posts in the last N minutes.
+
+    Rate-limit source of truth for the publisher: counts distinct
+    ``provider_post_id`` values on successful live attempts, so a composite
+    batch covering N codes counts as ONE post. The previous
+    ``get_published_codes_count_since`` counter (published rows in
+    ``extracted_codes``) over-counted composite publishes by the number of
+    codes in each batch.
+    """
+    conn = get_connection()
+    (count,) = conn.execute(
+        """
+        SELECT COUNT(DISTINCT provider_post_id)
+        FROM publish_attempts
+        WHERE status = 'success'
+          AND provider_post_id IS NOT NULL
+          AND attempted_at > datetime('now', ?)
+        """,
+        (f"-{since_minutes} minutes",),
+    ).fetchone()
+    conn.close()
+    return int(count or 0)
+
+
+def latest_live_success_time() -> str | None:
+    """Return ``attempted_at`` of the most recent live successful post.
+
+    Survives process restarts, unlike the publisher's in-memory
+    ``_last_post_time`` cache: a freshly started container must not skip
+    the min-interval check for its first post.
+    """
+    conn = get_connection()
+    row = conn.execute(
+        """
+        SELECT MAX(attempted_at)
+        FROM publish_attempts
+        WHERE status = 'success'
+          AND provider_post_id IS NOT NULL
+        """
+    ).fetchone()
+    conn.close()
+    return str(row[0]) if row and row[0] else None
+
+
 # ── publish_attempts ──────────────────────────────────────────────────────────
 
 def record_publish_attempt(

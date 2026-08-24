@@ -12,11 +12,7 @@ from datetime import UTC, datetime
 import requests
 
 import config
-from collectors.jina_reader import (
-    JinaReaderError,
-    fetch_jina_markdown,
-    html_to_readable_text,
-)
+from collectors.jina_reader import html_to_readable_text
 from collectors.retry import fetch_with_retry
 from storage.checkpoints import (
     build_transport_checkpoint_update,
@@ -245,22 +241,15 @@ class FandomCollector:
             return self._fetch_desktop_html()
 
     def _fetch_source(self) -> tuple[str, str]:
-        try:
-            return (
-                fetch_jina_markdown(
-                    self._page_url,
-                    timeout=self._timeout,
-                    label="fandom_gl_jina",
-                ),
-                "fandom_gl_jina_markdown",
-            )
-        except (requests.RequestException, JinaReaderError) as exc:
-            logger.warning(
-                "Fandom Jina fetch failed (%s: %s); falling back to direct transport",
-                type(exc).__name__,
-                exc,
-            )
-            return html_to_readable_text(self._fetch_html()), "fandom_gl_direct_text"
+        """MediaWiki API first; desktop HTML fallback lives in _fetch_html.
+
+        The Jina Reader leg was removed: production logs showed
+        jina_challenge_response on nearly every cycle while the MediaWiki
+        API kept succeeding, so the extra transport only burned one request
+        plus one warning per cycle without adding value. The direct slot
+        sha continues seamlessly (same representation, same source kind).
+        """
+        return html_to_readable_text(self._fetch_html()), "fandom_gl_direct_text"
 
     # ── Public contract ─────────────────────────────────────────────────────
 
