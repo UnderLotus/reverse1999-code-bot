@@ -2,105 +2,66 @@
 
 [繁體中文](README_TW.md)
 
-R1999 Code Bot watches public Reverse: 1999 redemption-code sources, extracts likely codes, deduplicates them in SQLite, and publishes new-code messages to Bluesky. It is built for long-running automated operation, but it can also run in dry-run mode for local verification.
+Monitors public *Reverse: 1999* redemption-code sources, extracts active codes with an LLM, deduplicates them in SQLite, and posts updates to Bluesky.
 
-If you only want regular code notifications, you do not need to host this bot. Follow the long-running Bluesky account instead: https://bsky.app/profile/r1999-code-kanban.bsky.social
+Want code notifications without hosting it yourself? Follow [@r1999-code-kanban.bsky.social](https://bsky.app/profile/r1999-code-kanban.bsky.social).
 
-## How it works
+## Architecture
 
 ```text
-public sources
-  ├─ Nitter RSS: GL / JP active source
-  ├─ Facebook FetchRSS: TW active source
-  ├─ Bahamut fixed redemption-code thread: TW / JP / GL fallback
-  ├─ Wikiru JP redemption-code page: JP supplement
-  ├─ Fandom Promotional Code page: GL supplement
-  └─ Pocket Tactics codes page: GL attributable-guide supplement
+Sources (4-source topology)
+  ├─ TW: Facebook (FetchRSS) + Bahamut fixed thread
+  ├─ JP: Wikiru JP + Bahamut fixed thread
+  └─ GL: Reddit (r/Reverse1999Codes via Arctic Shift JSON API) + Bahamut fixed thread
         ↓
-normalization → coarse eligibility → source-batched LLM extraction
+Normalization → Coarse filter → Source-batched LLM extraction
         ↓
-SQLite deduplication and resume state
+SQLite dedup (authority-ranked provenance), expiry parsing & resume state
         ↓
-Bluesky formatter and publisher
+Unified Step 7 publish planner → Bluesky formatter & publisher
 ```
 
-Source health is source-aware. A Wikiru, Fandom, or Pocket Tactics outage is recorded as supplemental-source health, not as an official server failure. A server is considered failed only when both its active source and the relevant Bahamut fallback path are unavailable.
+- **Health policy**: A single source outage records `*_source_unavailable` while other sources continue advancing their checkpoints. A server fails health (`server_health_fail`) only when both its dedicated source and Bahamut fail in the same cycle.
+- **Publishing**: Step 0 recovers unfinished extractions only; Step 6 marks expired codes; Step 7 plans and publishes pending backlog + new codes in a single pass. Codes valid across multiple servers appear under each server (`TW`, `JP`, `GL`).
+- **Cold-start safety**: First snapshots from sources with no checkpoint are tagged `baseline_suppressed` so historical codes are not posted as new.
 
 ## Quick start
 
-Requirements: Python 3.12+, SQLite through Python `sqlite3`, and the packages in `requirements.txt`.
+Requires Python 3.12+.
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+pip install -r requirements.txt
 cp .env.example .env
+# Load .env into your shell / supervisor, then verify offline:
 python -m pytest -q
 PUBLISH_DRY_RUN=true python main.py
 ```
 
-The app reads process environment variables. It does not automatically load `.env`; load it with your shell, process manager, Docker, or another supervisor before starting Python.
+The bot reads process environment variables directly (it does not auto-load `.env`). Keep `PUBLISH_DRY_RUN=true` until you have verified logs, SQLite rows, and formatted output.
 
 ## Configuration
 
-All deployment-specific values belong in environment variables. Do not commit local `.env` files, databases, logs, or real credentials.
-
-Common settings:
+See [`.env.example`](.env.example) for the complete list. The required variables for live operation:
 
 | Variable | Purpose |
 | --- | --- |
-| `DB_PATH` | SQLite database path; default is `data/r1999_codes.db`. |
-| `NITTER_PRIMARY_BASE_URL` / `NITTER_FALLBACK_BASE_URLS` | Nitter RSS base URLs for GL / JP collection. |
-| `FACEBOOK_FETCHRSS_FEED_URL` | FetchRSS feed URL for the TW Facebook source. |
-| `BAHAMUT_THREAD_URL` | Fixed Bahamut redemption-code thread URL (display thread only; the Jina Reader path targets the canonical Co single-floor route). |
-| `BAHAMUT_FETCH_PROVIDER` | `jina_reader` (default, raw HTML) or `desktop_html` (legacy rollback). |
-| `BAHAMUT_JINA_MAX_BODY_BYTES` | Bounded Jina response cap; bodies above the cap fail closed (default 1048576). |
-| `BAHAMUT_JINA_READER_BASE_URL` | Jina Reader base URL (default `https://r.jina.ai`). |
-| `WIKIRU_PAGE_URL` | JP Wikiru redemption-code page. |
-| `FANDOM_GL_PAGE_URL` / `FANDOM_GL_API_URL` | GL Fandom page / MediaWiki API source. |
-| `POCKETTACTICS_URL` / `ENABLE_POCKETTACTICS` | GL Pocket Tactics attributable-guide source and enable flag. |
-| `LLM_PRIMARY_*` / `LLM_FALLBACK_*` | Required primary OpenAI-compatible extraction endpoint; fallback is optional. |
-| `PUBLISH_DRY_RUN` | Keep `true` until live posting is intentionally enabled. |
-| `BLUESKY_HANDLE` / `BLUESKY_APP_PASSWORD` | Required only for live Bluesky publishing. |
-| `CYCLE_INTERVAL_HOURS` | Scheduler interval; default is 6 hours. |
+| `LLM_PRIMARY_BASE_URL` / `LLM_PRIMARY_API_KEY` / `LLM_PRIMARY_MODEL` | Required OpenAI-compatible extraction endpoint (`LLM_FALLBACK_*` optional). |
+| `FACEBOOK_FETCHRSS_FEED_URL` | TW Facebook FetchRSS feed URL. |
+| `PUBLISH_DRY_RUN` | Default `true`; set `false` for live Bluesky posting. |
+| `BLUESKY_HANDLE` / `BLUESKY_APP_PASSWORD` | Required only when `PUBLISH_DRY_RUN=false`. |
 
-At process startup, the bot sends a bounded capability probe to each configured primary and fallback model. It logs and caches each model's `json_schema`, `json_object`, or plain-JSON mode for that process; no credentials or response content are logged.
+Common optional overrides:
 
-For live posting, set `PUBLISH_DRY_RUN=false` only after the database, logs, and formatted output have been checked.
-
-## Transport-specific checkpoints
-
-Fandom, Pocket Tactics, and Bahamut keep independent `jina` and `direct` transport slots inside the existing SQLite checkpoint row. Only the validated transport used by the current cycle updates its slot; the bot does not fetch both transports routinely. Switching transports may intentionally replay once if that transport has never been completed before. Legacy flat hashes migrate on the first validated observation without being copied into both slots; malformed v2 checkpoint JSON fails closed and preserves the stored bytes.
-
-## Bahamut Jina transport
-
-Bahamut is fetched credential-free through Jina Reader using the canonical `Co.php?bsn=75028&sn=13937` first-floor route. The bot validates the expected DOM identity and parses only that floor.
-
-- **Trust boundary:** Jina Reader is the upstream trust root. The bot does not verify an origin signature and cannot detect content injected inside the accepted article.
-- **Fail-closed:** Invalid DOM identity, challenge pages, transport failures, malformed checkpoint state, and responses above `BAHAMUT_JINA_MAX_BODY_BYTES` do not advance the checkpoint.
-- **Upgrade:** Keep the existing database. Evergreen-page cold-start baselines remain suppressed from publishing; extraction completion is recorded only after durable persistence, and existing LLM attempt rows are backfilled once during DB initialization.
-- **Verification and rollback:** Review one dry-run checkpoint after deployment. Use `BAHAMUT_FETCH_PROVIDER=desktop_html` for degraded rollback or `ENABLE_BAHAMUT=false` to disable the source.
-
-## Useful commands
-
-Run the offline default test suite. Live external integration tests are excluded and no network request is made:
-
-```bash
-python -m pytest -q
-```
-
-Run the two real LLM integration tests only when the required credentials and network access are intentionally available:
-
-```bash
-python -m pytest tests/test_integration.py -m integration -v
-```
-
-Run one scheduled bot process in dry-run mode:
-
-```bash
-PUBLISH_DRY_RUN=true python main.py
-```
+| Variable | Default |
+| --- | --- |
+| `DB_PATH` | `data/r1999_codes.db` |
+| `CYCLE_INTERVAL_HOURS` | `6` |
+| `ENABLE_FACEBOOK` / `ENABLE_BAHAMUT` / `ENABLE_WIKIRU` / `ENABLE_REDDIT` | `true` |
+| `BAHAMUT_FETCH_PROVIDER` | `jina_reader` (`desktop_html` for direct rollback) |
+| `REDDIT_FEED_URLS` | Arctic Shift JSON endpoint for `r/Reverse1999Codes` (also accepts Atom XML) |
+| `PUBLISH_MAX_BATCHES_PER_CYCLE` | `1` (overflow defers to next cycle) |
 
 ## Docker
 
@@ -114,33 +75,27 @@ docker run --rm \
   r1999-code-bot
 ```
 
-Clean release artifacts include `release_identity.json`, so ordinary Docker builds need no identity build arguments. A development checkout without a generated manifest reports metadata as `unknown`.
+For Synology DSM Compose deployment, see [`docs/deploy-synology-dsm.md`](docs/deploy-synology-dsm.md).
 
-Keep `PUBLISH_DRY_RUN=true` for first-run validation. Use a persistent mounted data directory for the SQLite database.
+## Testing
+
+```bash
+python -m pytest -q                                       # offline suite (default)
+python -m pytest tests/test_integration.py -m integration -v  # live LLM (opt-in)
+```
 
 ## Repository map
 
-| Path | Purpose |
+| Path | Role |
 | --- | --- |
-| `main.py`, `main_policy.py` | Scheduler, pipeline orchestration, health and checkpoint policy. |
-| `collectors/` | Nitter, Facebook, Bahamut, Wikiru, Fandom, and Pocket Tactics collection and source normalization. |
-| `filters/` | Multilingual coarse-filter signals. |
-| `llm/` | Required-primary OpenAI-compatible extraction and batching; fallback endpoint optional. |
-| `publisher/` | Bluesky formatting and publishing. |
-| `storage/` | SQLite schema and database access. |
-| `docs/` | Deployment notes. |
-
-## Security and privacy
-
-- Keep `.env`, local databases, logs, caches, generated support bundles, and real credentials out of git.
-- Use Bluesky App Passwords for live publishing; do not store the account password.
-- Treat FetchRSS feed URLs, LLM endpoints, model names, API keys, and Bluesky credentials as deployment-specific values.
-- `.env.example` must stay placeholder-only and safe to publish.
-
-## Acknowledgments
-
-Thanks to the public Bahamut thread maintainers, wiki contributors, Pocket Tactics, and the Nitter project for public source availability that makes cross-source validation possible.
+| `main.py`, `main_policy.py`, `config.py` | Orchestrator, health/checkpoint policy, env config |
+| `collectors/` | Facebook, Bahamut, Wikiru JP, Reddit GL collectors, authority & source labels |
+| `filters/`, `llm/` | Coarse filter, source-aware prompts, OpenAI-compatible extraction |
+| `pipeline/` | Extraction persistence & unified Step 7 publish planner |
+| `publisher/` | Bluesky compact formatter & rate-limited publisher |
+| `storage/` | SQLite schema, migrations, expiry parsing, checkpoints |
+| `docs/` | Deployment guide, release process, architecture decisions |
 
 ## License
 
-MIT. See `LICENSE`.
+MIT — see [`LICENSE`](LICENSE).

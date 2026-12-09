@@ -1,61 +1,20 @@
 """
 Source-specific checkpoint serialization.
 
-Move-first refactor (ticket "Move checkpoint serialization out of
-CodeBot"): ``CodeBot`` used to own both orchestration and the SQLite
-encoding / decoding of every source's checkpoint. This module owns the
-storage-side half:
-
-    DB checkpoint row  <->  source-specific checkpoint dict
-
-while ``main.py`` keeps the orchestration half (when to load, which
-collector succeeded, when to advance) and ``main_policy.py`` keeps the
-advance-policy half (``decide_checkpoint_actions``).
-
-Each source's semantics stay explicit — there is deliberately no
-generic checkpoint adapter / registry.  Shared JSON decode plumbing is
-the only local deduplication.
+Active sources:
+  - ``facebook`` (TW FetchRSS guid cursor)
+  - ``bahamut``  (TW / JP / GL transport-aware content-hash cursor)
+  - ``wikiru``   (JP semantic content-hash cursor)
+  - ``reddit``   (GL Atom RSS seen_entry_ids cursor)
 """
 
 import json
-import sys
 
 import config
-
-
-def _db():
-    """Resolve the storage.db module lazily.
-
-    Mirrors ``pipeline.extraction_persistence._db``: tests pin
-    ``sys.modules["storage.db"]`` at runtime, and an eager
-    ``from storage import db`` would keep the import-time object and
-    silently miss those pins.
-
-    If the package has not been imported yet (module used standalone),
-    fall back to a real import so the module works independently of
-    call-site import order.
-    """
-    import importlib
-
-    package = sys.modules.get("storage")
-    if package is None:
-        return importlib.import_module("storage.db")
-    db = getattr(package, "db", None)
-    if db is not None:
-        return db
-    pinned = sys.modules.get("storage.db")
-    if pinned is not None:
-        return pinned
-    return importlib.import_module("storage.db")
+from storage import db
 
 
 def _decode_cursor_dict(raw: str | None) -> dict:
-    """Decode a legacy cursor JSON payload permissively.
-
-    Wikiru retains its historical compatibility behavior. The three
-    transport-aware sources use ``_load_transport_checkpoint`` below, which
-    rejects malformed non-empty JSON instead of silently treating it as new.
-    """
     if not raw:
         return {}
     try:
@@ -70,7 +29,6 @@ _TRANSPORTS = ("jina", "direct")
 
 
 def _corrupted_transport_checkpoint(reason: str, error: str = "") -> dict:
-    """Return a non-throwing corruption marker for collector wrappers."""
     return {
         "_transport_checkpoint_corrupted": True,
         "_transport_checkpoint_reason": reason,
@@ -79,8 +37,7 @@ def _corrupted_transport_checkpoint(reason: str, error: str = "") -> dict:
 
 
 def _load_transport_checkpoint(source: str, account: str, server: str) -> dict | None:
-    """Load a transport-aware checkpoint without rewriting legacy bytes."""
-    cp = _db().get_checkpoint(source, account, server)
+    cp = db.get_checkpoint(source, account, server)
     if not cp:
         return None
     raw = cp.get("cursor_json") or ""
@@ -115,8 +72,6 @@ def _load_transport_checkpoint(source: str, account: str, server: str) -> dict |
             ):
                 return _corrupted_transport_checkpoint("invalid_transport_slots")
             return decoded
-        # Existing non-v2 JSON is an unscoped legacy candidate. Never infer
-        # which transport produced it; the first observed transport decides.
         legacy = dict(decoded)
     else:
         legacy = {}
@@ -128,7 +83,6 @@ def _load_transport_checkpoint(source: str, account: str, server: str) -> dict |
 
 
 def transport_checkpoint_slot(checkpoint: dict | None, transport: str) -> dict | None:
-    """Return one transport slot, or the unscoped legacy candidate."""
     if not checkpoint or checkpoint.get("_transport_checkpoint_corrupted"):
         return None
     if checkpoint.get("schema_version") == TRANSPORT_CHECKPOINT_SCHEMA_VERSION:
@@ -147,7 +101,6 @@ def is_transport_checkpoint_v2(checkpoint: dict | None) -> bool:
 
 
 def latest_transport_value(checkpoint: dict | None, key: str):
-    """Return a value from the last completed slot, then the other slot."""
     if not checkpoint:
         return None
     if is_transport_checkpoint_v2(checkpoint):
@@ -168,7 +121,6 @@ def merge_persisted_transport_checkpoint(
     server: str,
     update: dict,
 ) -> dict:
-    """Merge an update with the current row before writing it."""
     current = _load_transport_checkpoint(source, account, server)
     if current and current.get("_transport_checkpoint_corrupted"):
         raise ValueError(
@@ -199,7 +151,6 @@ def build_transport_checkpoint_update(
     transport: str,
     slot: dict,
 ) -> dict:
-    """Merge one completed transport slot into a schema-v2 update."""
     if transport not in _TRANSPORTS:
         raise ValueError(f"unsupported checkpoint transport: {transport}")
     slots: dict[str, dict] = {}
@@ -213,51 +164,15 @@ def build_transport_checkpoint_update(
         "last_completed_transport": transport,
         "transport_slots": slots,
     }
-    # Keep a bounded flat compatibility view for existing logs/tests/tools;
-    # collectors and v2 storage comparisons use transport_slots as authority.
     update.update(slot)
     return update
 
 
-# ── Twitter / Nitter ─────────────────────────────────────────────────────
-
-
-def load_twitter() -> dict | None:
-    """Load Twitter/Nitter checkpoints keyed by server (GL/JP)."""
-    result = {}
-    for server in ("GL", "JP"):
-        cp = _db().get_checkpoint("nitter", f"@Reverse1999_{server}", server)
-        if cp:
-            result[server] = {
-                "last_seen_tweet_id": cp.get("cursor_value") or cp.get("last_seen_post_id") or "",
-                "last_seen_created_at": cp.get("last_seen_created_at") or "",
-                "last_seen_text_snippet": cp.get("last_seen_text_snippet") or "",
-            }
-    return result if result else None
-
-
-def save_twitter(update: dict) -> None:
-    """Save Twitter/Nitter checkpoint updates for each server."""
-    for server, data in update.items():
-        account = f"@Reverse1999_{server}"
-        _db().upsert_checkpoint(
-            source="nitter",
-            account=account,
-            server=server,
-            cursor_type="tweet_id",
-            cursor_value=data.get("last_seen_tweet_id", ""),
-            last_seen_post_id=data.get("last_seen_tweet_id"),
-            last_seen_created_at=data.get("last_seen_created_at"),
-            last_seen_text_snippet=data.get("last_seen_text_snippet"),
-        )
-
-
-# ── Facebook ─────────────────────────────────────────────────────────────
+# ── Facebook (TW) ────────────────────────────────────────────────────────────
 
 
 def load_facebook() -> dict | None:
-    """Load Facebook checkpoint from SQLite. Returns dict or None."""
-    cp = _db().get_checkpoint("facebook", config.FACEBOOK_ACCOUNT_LABEL, "TW")
+    cp = db.get_checkpoint("facebook", config.FACEBOOK_ACCOUNT_LABEL, "TW")
     if not cp:
         return None
     return {
@@ -269,8 +184,7 @@ def load_facebook() -> dict | None:
 
 
 def save_facebook(update: dict) -> None:
-    """Save Facebook guid-based checkpoint."""
-    _db().upsert_checkpoint(
+    db.upsert_checkpoint(
         source="facebook",
         account=config.FACEBOOK_ACCOUNT_LABEL,
         server="TW",
@@ -281,11 +195,10 @@ def save_facebook(update: dict) -> None:
     )
 
 
-# ── Bahamut ──────────────────────────────────────────────────────────────
+# ── Bahamut (TW / JP / GL) ───────────────────────────────────────────────────
 
 
 def load_bahamut() -> dict | None:
-    """Load Bahamut transport-specific checkpoint without rewriting bytes."""
     loaded = _load_transport_checkpoint("bahamut", "TW", "TW")
     if loaded and loaded.get("_transport_checkpoint_corrupted"):
         return {
@@ -302,10 +215,9 @@ def load_bahamut() -> dict | None:
 
 
 def save_bahamut(update: dict) -> None:
-    """Save Bahamut v2 checkpoint and preserve both transport slots."""
     if update.get("schema_version") != TRANSPORT_CHECKPOINT_SCHEMA_VERSION:
         cursor_value = update.get("last_seen_code_payload_sha256") or update.get("last_seen_text_sha256", "")
-        _db().upsert_checkpoint(
+        db.upsert_checkpoint(
             source="bahamut", account="TW", server="TW",
             cursor_type="content_hash", cursor_value=cursor_value,
             cursor_json=json.dumps(update, ensure_ascii=False),
@@ -317,7 +229,7 @@ def save_bahamut(update: dict) -> None:
     transport = update.get("last_completed_transport", "direct")
     slot = transport_checkpoint_slot(update, transport) or update
     cursor_value = slot.get("last_seen_text_sha256", "")
-    _db().upsert_checkpoint(
+    db.upsert_checkpoint(
         source="bahamut", account="TW", server="TW",
         cursor_type="content_hash", cursor_value=cursor_value,
         cursor_json=json.dumps(update, ensure_ascii=False),
@@ -326,17 +238,11 @@ def save_bahamut(update: dict) -> None:
     )
 
 
-# ── Wikiru / Fandom (content-hash wiki / promo-page sources) ─────────────
+# ── Wikiru (JP) ──────────────────────────────────────────────────────────────
 
 
 def _load_content_hash_checkpoint(source: str, account: str, server: str) -> dict | None:
-    """Shared load for the Wikiru / Fandom content-hash checkpoints.
-
-    Returns the canonical payload sha (emit gate), the raw parent sha
-    (observability / migration alias), plus ``last_seen_url`` /
-    ``last_seen_text_snippet``, or ``None`` if the row does not exist.
-    """
-    cp = _db().get_checkpoint(source, account, server)
+    cp = db.get_checkpoint(source, account, server)
     if not cp:
         return None
     cursor_json_str = cp.get("cursor_json") or ""
@@ -363,32 +269,17 @@ def _load_content_hash_checkpoint(source: str, account: str, server: str) -> dic
         "last_seen_url": url,
         "last_seen_text_snippet": snippet,
     }
-    # Strip empty keys so the collector's ``checkpoint.get(...)``
-    # returns ``None`` on a legacy checkpoint that did not have
-    # the new field — that's how it knows to fall back to the
-    # legacy ``last_seen_text_sha256`` match.
     return {k: v for k, v in out.items() if v}
 
 
 def _save_content_hash_checkpoint(
     source: str, account: str, server: str, update: dict | None,
 ) -> None:
-    """Shared save for the Wikiru / Fandom content-hash checkpoints.
-
-    ``cursor_value`` now carries the canonical parser-row-set sha, not
-    the raw-HTML parent sha. The raw parent sha is still embedded in
-    ``cursor_json`` as ``last_seen_text_sha256``.
-    """
     if not update:
         return
-    cursor_value = update.get("last_seen_code_payload_sha256", "")
-    if not cursor_value:
-        # Defensive: a caller that somehow hands us an update
-        # without the new key falls back to the legacy raw-sha
-        # so we don't accidentally write an empty cursor_value.
-        cursor_value = update.get("last_seen_text_sha256", "")
+    cursor_value = update.get("last_seen_code_payload_sha256", "") or update.get("last_seen_text_sha256", "")
     cursor_json = json.dumps(update, ensure_ascii=False)
-    _db().upsert_checkpoint(
+    db.upsert_checkpoint(
         source=source,
         account=account,
         server=server,
@@ -401,74 +292,47 @@ def _save_content_hash_checkpoint(
 
 
 def load_wikiru() -> dict | None:
-    """Load Wikiru JP content-hash checkpoint (see
-    :func:`_load_content_hash_checkpoint`)."""
     return _load_content_hash_checkpoint("wikiru", "Wikiru_JP", "JP")
 
 
 def save_wikiru(update: dict | None) -> None:
-    """Save Wikiru JP content-hash checkpoint."""
     _save_content_hash_checkpoint("wikiru", "Wikiru_JP", "JP", update)
 
 
-def load_fandom() -> dict | None:
-    """Load Fandom GL transport-specific content checkpoint."""
-    return _load_transport_checkpoint("fandom", "Fandom_GL", "GL")
+# ── Reddit (GL) ──────────────────────────────────────────────────────────────
 
 
-def save_fandom(update: dict | None) -> None:
-    """Save Fandom GL transport-specific checkpoint."""
+def load_reddit() -> dict | None:
+    cp = db.get_checkpoint("reddit", "Reddit_GL", "GL")
+    if not cp:
+        return None
+    decoded = _decode_cursor_dict(cp.get("cursor_json"))
+    seen_ids = decoded.get("seen_entry_ids")
+    if not isinstance(seen_ids, list):
+        seen_ids = []
+    last_id = decoded.get("last_seen_entry_id") or cp.get("cursor_value") or ""
+    if last_id and last_id not in seen_ids:
+        seen_ids = [*seen_ids, last_id]
+    return {
+        "seen_entry_ids": [str(x) for x in seen_ids if x],
+        "last_seen_entry_id": str(last_id),
+        "last_seen_created_at": cp.get("last_seen_created_at") or decoded.get("last_seen_created_at") or "",
+        "last_seen_text_snippet": cp.get("last_seen_text_snippet") or decoded.get("last_seen_text_snippet") or "",
+    }
+
+
+def save_reddit(update: dict | None) -> None:
     if not update:
         return
-    if update.get("schema_version") != TRANSPORT_CHECKPOINT_SCHEMA_VERSION:
-        _save_content_hash_checkpoint("fandom", "Fandom_GL", "GL", update)
-        return
-    update = merge_persisted_transport_checkpoint("fandom", "Fandom_GL", "GL", update)
-    transport = update.get("last_completed_transport", "direct")
-    slot = transport_checkpoint_slot(update, transport) or update
-    cursor_value = slot.get("last_seen_text_sha256", "")
-    _db().upsert_checkpoint(
-        source="fandom", account="Fandom_GL", server="GL",
-        cursor_type="content_hash", cursor_value=cursor_value,
+    last_id = str(update.get("last_seen_entry_id") or "")
+    db.upsert_checkpoint(
+        source="reddit",
+        account="Reddit_GL",
+        server="GL",
+        cursor_type="reddit_entry_ids",
+        cursor_value=last_id,
         cursor_json=json.dumps(update, ensure_ascii=False),
-        last_seen_text_snippet=slot.get("last_seen_text_snippet"),
-    )
-
-
-# ── Pocket Tactics ───────────────────────────────────────────────────────
-
-
-def load_pockettactics() -> dict | None:
-    """Load Pocket Tactics GL transport-specific checkpoint."""
-    return _load_transport_checkpoint("pockettactics", "PocketTactics", "GL")
-
-
-def save_pockettactics(update: dict | None) -> None:
-    """Save Pocket Tactics v2 checkpoint and preserve both slots."""
-    if not update:
-        return
-    if update.get("schema_version") != TRANSPORT_CHECKPOINT_SCHEMA_VERSION:
-        cursor_value = update.get("last_seen_text_sha256", "")
-        synthetic_post_id = f"pt_{cursor_value[:16]}" if cursor_value else ""
-        _db().upsert_checkpoint(
-            source="pockettactics", account="PocketTactics", server="GL",
-            cursor_type="content_hash", cursor_value=cursor_value,
-            cursor_json=json.dumps(update, ensure_ascii=False),
-            last_seen_post_id=synthetic_post_id or None,
-            last_seen_created_at=update.get("last_seen_article_modified_time"),
-            last_seen_text_snippet=update.get("last_seen_text_snippet"),
-        )
-        return
-    update = merge_persisted_transport_checkpoint("pockettactics", "PocketTactics", "GL", update)
-    transport = update.get("last_completed_transport", "direct")
-    slot = transport_checkpoint_slot(update, transport) or update
-    cursor_value = slot.get("last_seen_text_sha256", "")
-    synthetic_post_id = f"pt_{cursor_value[:16]}" if cursor_value else None
-    _db().upsert_checkpoint(
-        source="pockettactics", account="PocketTactics", server="GL",
-        cursor_type="content_hash", cursor_value=cursor_value,
-        cursor_json=json.dumps(update, ensure_ascii=False),
-        last_seen_post_id=synthetic_post_id,
-        last_seen_created_at=slot.get("last_seen_article_modified_time"),
-        last_seen_text_snippet=slot.get("last_seen_text_snippet"),
+        last_seen_post_id=last_id or None,
+        last_seen_created_at=update.get("last_seen_created_at"),
+        last_seen_text_snippet=update.get("last_seen_text_snippet"),
     )

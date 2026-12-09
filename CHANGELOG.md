@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+## v2.0.0 — 2026-12-09
+
+### English
+
+#### Changed
+
+- Simplified source topology to 4 active sources: TW (Facebook FetchRSS + Bahamut), JP (Wikiru JP + Bahamut), and GL (Reddit `r/Reverse1999Codes` via Arctic Shift JSON API + Bahamut).
+- Rewrote expiry parsing to take range end dates (`7/27~8/2`, `5/25-5/31`), handle Dec→Jan rollover, convert ISO-8601 and named/UTC offsets to SQLite UTC timestamps, and compare via `datetime()`.
+- Unified publishing into a single-pass Step 7 planner that always runs (even when 0 new posts are collected), preserves multi-server codes per server (`TW → JP → GL`), and accepts pure Japanese/Chinese codes.
+- Persisted three-state cold-start baseline identity and `ingested_run_id` on `raw_posts` so LLM retries preserve baseline status without suppressing same-cycle non-baseline observations.
+- Preserved Bahamut's 3-column HTML table structure (`| code | 更新日 | 兌換期限 |`, ignoring HTML comments) and aligned `BAHAMUT_SYSTEM_PROMPT` to emit one item per code row, preventing `*...` remarks (such as `*週一補給福利`) or `更新日` dates from being extracted as codes or expiry hints.
+
+#### Fixed
+
+- `_parse_db_timestamp()` now respects explicit timezone offsets in ISO timestamps instead of overwriting them as UTC.
+
+#### Removed
+
+- Removed Twitter/Nitter, Fandom GL, and Pocket Tactics collectors, prompts, checkpoints, config keys, and legacy fixtures.
+- Removed the cold-start `[Health Check OK]` Bluesky posting path (`ENABLE_COLD_START_HEALTH_POST`).
+
+#### Upgrade notes
+
+- Existing SQLite databases migrate automatically on startup (`raw_posts.baseline_suppressed_reason`, `raw_posts.ingested_run_id`), and legacy provenance rows remain readable.
+- Removed environment variables (`ENABLE_TWITTER`, `ENABLE_FANDOM`, `ENABLE_POCKETTACTICS`, `ENABLE_COLD_START_HEALTH_POST`, etc.) are ignored if left in `.env`; see `.env.example` for the current 4-source configuration (`ENABLE_REDDIT`, `REDDIT_FEED_URLS`).
+
+### 繁體中文
+
+#### 變更
+
+- 精簡為 4 個低阻力來源：TW（Facebook FetchRSS + 巴哈姆特）、JP（Wikiru JP + 巴哈姆特）、GL（Reddit `r/Reverse1999Codes` via Arctic Shift JSON API + 巴哈姆特）。
+- 重寫過期時間解析：日期區間一律取結束日（`7/27~8/2`、`5/25-5/31`）、處理跨年 `M/D`、支援 ISO-8601 與命名/UTC 時區轉存為 SQLite UTC 時間並以 `datetime()` 比對。
+- 統一改為單次 Step 7 發布流程（即使當輪 0 篇新文仍會處理既有待發佇列）、移除跨服吞碼（`TW → JP → GL` 各服獨立保留），並支援純中日文序號。
+- 在 `raw_posts` 持久化三態 baseline 標記與 `ingested_run_id`，確保 LLM 重試保留歷史貼文的 baseline 身分，且同輪非 baseline 來源補跑成功時能正常恢復發文資格。
+- 保留巴哈姆特 HTML 3 欄表格結構（`| code | 更新日 | 兌換期限 |`，忽略 HTML 註解）並調整 `BAHAMUT_SYSTEM_PROMPT` 為同一列一碼一筆，避免將 `*週一補給福利` 等備註或 `更新日` 誤抽為序號或到期日。
+
+#### 修正
+
+- `_parse_db_timestamp()` 現在會正確保留 ISO 時間戳中的明確時區偏移，不再覆寫為 UTC。
+
+#### 移除
+
+- 移除 Twitter/Nitter、Fandom GL 與 Pocket Tactics 的採集器、prompt、checkpoint、環境變數與舊 fixtures。
+- 移除冷啟動 `[Health Check OK]` Bluesky 發文路徑（`ENABLE_COLD_START_HEALTH_POST`）。
+
+#### 升級注意
+
+- 既有 SQLite 資料庫會在啟動時自動遷移（新增 `raw_posts.baseline_suppressed_reason`、`raw_posts.ingested_run_id`），歷史 provenance 紀錄維持可讀。
+- 舊環境變數（`ENABLE_TWITTER`、`ENABLE_FANDOM`、`ENABLE_POCKETTACTICS`、`ENABLE_COLD_START_HEALTH_POST` 等）若仍留在 `.env` 會被自動忽略；現行 4 來源設定請參考 `.env.example`（含 `ENABLE_REDDIT`、`REDDIT_FEED_URLS`）。
+
 ## v1.5.2 — 2026-08-24
 
 ### English

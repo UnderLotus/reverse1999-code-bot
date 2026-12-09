@@ -1,85 +1,55 @@
 """
 R1999 Code Bot v2 — Main entry point and orchestration loop.
 
+Active 4-source architecture:
+  - JP: Wikiru JP + Bahamut
+  - GL: Reddit GL RSS + Bahamut
+  - TW: Facebook FetchRSS + Bahamut
+
 Cycle flow (every CYCLE_INTERVAL_HOURS hours):
-  Collect → Coarse filter → Accumulate → LLM fine filter → DB write → Publish new
+  Step 0: Resume incomplete extractions (coarse filter -> LLM -> persist)
+  Step 1–2: Collect from Facebook, Bahamut, Wikiru, Reddit
+  Step 3–5: Ingest new posts -> coarse filter -> LLM extract -> persist
+  Step 6: Mark expired codes
+  Step 7: Single unified publish pass (backlog + fresh codes together)
+  Step 8: Per-source independent checkpoint updates
+  Step 9–10: Finalize pipeline_runs & raw data retention cleanup
 """
 
+from __future__ import annotations
+
+import json
 import logging
-import sqlite3
 import time
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
 
 import schedule
 
 import config
 from collectors.bahamut_collector import BahamutCollector
 from collectors.facebook_collector import FacebookCollector
-from collectors.fandom_collector import FandomCollector
-
-# t_e99d6284: Pocket Tactics GL 是 Bahamut 替代策略選定的 attributable
-# guide 來源。與既有 5 條 collector 並列，由 ``_collect_pockettactics``
-# wrapper 接入 run_cycle。失敗時僅單獨記
-# `pockettactics_source_unavailable`，不升級 server-level health fail。
-from collectors.pockettactics_collector import PocketTacticsCollector
-from collectors.twitter_collector import TwitterCollector
-
-# t_80117418: t_89f6418c 後續 — 兩條「補充來源」的 collector 接入。
-# Wikiru JP 與 Fandom GL 兩條 wiki / promo page 來源為主流程的
-# 補充資料源，與 Nitter / Facebook / Bahamut 並列為 CodeBot 5 條
-# source 之一（main_policy SOURCE_NAME_*）。失敗時僅單獨記
-# `wikiru_source_unavailable` / `fandom_source_unavailable`，不
-# 升級為 server-level health fail（兩者非 upstream+fallback pair）。
+from collectors.reddit_collector import RedditCollector
 from collectors.wikiru_collector import WikiruCollector
 from filters.coarse_filter import coarse_filter
 from llm.fine_filter import LLMFineFilter
-
-# P3-A: 輕量 policy helper 拆分。See main_policy.py docstring + audit D3.
-# 只用於 source health / fallback 判定、checkpoint update policy、
-# pipeline status 判定；不介入 LLM retry / resume / DB I/O。
 from main_policy import (
     SOURCE_NAME_BAHAMUT,
     SOURCE_NAME_FACEBOOK,
-    SOURCE_NAME_FANDOM,
-    SOURCE_NAME_POCKETTACTICS,
-    SOURCE_NAME_TWITTER,
+    SOURCE_NAME_REDDIT,
     SOURCE_NAME_WIKIRU,
     TAG_SERVER_HEALTH_FAIL,
-    compute_nitter_per_server_unavailable_tags,
     compute_source_unavailable_tags,
     decide_checkpoint_actions,
     has_server_health_fail,
     should_pipeline_status_fail,
 )
-
-# t_e99d6284: same-cycle reconciliation layer. 在 DB 寫入前，把
-# ``(code, server)`` bucket 內多源觀察合併成單一 canonical row，
-# 權威來源優先（official > public wiki > attributable guide >
-# bahamut），tie-break 用 field quality。Fix the UP9VYKDG regression
-# where a Bahamut 7/13 row silently beat the official 2026/7/19 row.
-# t_a212d9d6: shared extraction persistence lives in the pipeline module.
-# Re-exported here so the existing test imports
-# (``from main import build_post_context_lookup``) stay valid.
-# No in-repo caller imports it via main today; the re-export is a
-# documented public compatibility surface (ruff-cleanup-plan Phase 1).
 from pipeline.extraction_persistence import (
     build_post_context_lookup,  # noqa: F401
     persist_extractions,
 )
-
-# Publication planning: fresh Step 7 and resume Layer 3 share one pure
-# planner (pipeline/publishing.py); main.py only executes the plan.
 from pipeline.publishing import build_publish_plan
 from publisher.bluesky_bot import BlueskyPublisher
-from publisher.formatter import (
-    _count_graphemes,
-    _is_likely_redeem_code,
-    format_cross_server_composite_post,
-)
 from startup_identity import emit_startup_identity_once
-
-# Checkpoint serialization lives in the storage layer (move-first
-# refactor): CodeBot only decides WHEN to load/save, not HOW.
 from storage import checkpoints, db
 
 logging.basicConfig(
@@ -87,6 +57,9 @@ logging.basicConfig(
     format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
 )
 logger = logging.getLogger("main")
+
+
+# ── Observability & failure helpers ──────────────────────────────────────────
 
 
 def _format_llm_batch_failure_error(
@@ -99,20 +72,7 @@ def _format_llm_batch_failure_error(
     metrics: dict,
     source: str,
 ) -> str:
-    """
-    Build a deterministic error string and update the cycle metrics for an
-    LLM batch-failure scenario (t_f8b16b11 F2). Returns the (possibly
-    extended) error message.
-
-    The string format is stable so the ``pipeline_runs.error`` column is
-    useful in dashboards: ``"<prefix>:<failed>/<attempted> batches;
-    primary=...; fallback=...; first_batch_post_ids=[...]"``.
-
-    The function does NOT mutate ``metrics["llm_batches_*"]`` in place
-    beyond the additive pattern that the caller already uses; we keep the
-    helper side-effect-free on the caller's ``metrics`` dict to avoid
-    double-counting if the caller has already updated it.
-    """
+    """Build a deterministic error string and update failure metrics."""
     if not failures:
         return current_error_msg or ""
     sample = failures[0]
@@ -122,44 +82,21 @@ def _format_llm_batch_failure_error(
         f"fallback={sample.get('fallback_error')!s}; "
         f"first_batch_post_ids={sample.get('post_ids')}"
     )
-    if current_error_msg is None:
-        new_err = err_str
-    else:
-        new_err = f"{current_error_msg}; {err_str}"
-    metrics["llm_batches_failed"] = (
-        metrics.get("llm_batches_failed", 0) + len(failures)
-    )
-    metrics["llm_batches_attempted"] = (
-        metrics.get("llm_batches_attempted", 0) + attempted
-    )
+    new_err = err_str if current_error_msg is None else f"{current_error_msg}; {err_str}"
+    metrics["llm_batches_failed"] = metrics.get("llm_batches_failed", 0) + len(failures)
+    metrics["llm_batches_attempted"] = metrics.get("llm_batches_attempted", 0) + attempted
     logger.error(
-        "%s LLM batch failures: %d/%d batches lost; "
-        "cycle will fail-closed. First failure: %s",
+        "%s LLM batch failures: %d/%d batches lost; cycle will fail-closed. First failure: %s",
         source, len(failures), attempted, err_str,
     )
     return new_err
 
 
 def _update_llm_fail_streak(attempted: int, succeeded: int) -> tuple[int, bool]:
-    """
-    P1-A: track consecutive cycles where the LLM step had candidates but
-    produced zero successes (audit F1: "連續三週期全部 LLM post 失敗時觸發
-    health fail / alarm 記錄").
-
-    The streak lives in ``app_settings`` so it survives container restarts.
-    A single LLM success resets it; a no-LLM-work cycle leaves it alone
-    (so a recovery cycle that happens to have no candidates doesn't wipe
-    a real alarm pattern).
-
-    Returns ``(new_streak, should_alarm)``. The alarm is one-shot: once it
-    fires, ``llm_fail_alarm_v1`` is set, and subsequent all-fail cycles
-    keep the streak counter growing but do NOT re-fire. A single
-    successful cycle clears the alarm so the next breach can re-fire.
-    """
+    """Track consecutive all-LLM-fail cycles in ``app_settings``."""
     threshold = int(getattr(config, "LLM_FAIL_ALARM_THRESHOLD", 3))
     try:
-        raw_current = db.get_setting("llm_fail_streak", "0") or "0"
-        current = int(raw_current)
+        current = int(db.get_setting("llm_fail_streak", "0") or "0")
     except (TypeError, ValueError):
         current = 0
     if attempted <= 0:
@@ -172,8 +109,7 @@ def _update_llm_fail_streak(attempted: int, succeeded: int) -> tuple[int, bool]:
     db.set_setting("llm_fail_streak", str(new_streak))
     if new_streak < threshold:
         return new_streak, False
-    already_armed = db.get_setting("llm_fail_alarm_v1", "0") == "1"
-    if already_armed:
+    if db.get_setting("llm_fail_alarm_v1", "0") == "1":
         return new_streak, False
     db.set_setting("llm_fail_alarm_v1", "1")
     return new_streak, True
@@ -183,38 +119,10 @@ def _log_publishable_queue_breakdown(
     unpublished: list[dict],
     logger: logging.Logger,
 ) -> None:
-    """
-    t_f8b16b11 F1 — observability helper.
-
-    When ``get_unpublished_codes()`` returns empty, the operator should
-    still see *why* there is nothing to publish. This function breaks the
-    universe of ``extracted_codes`` rows into:
-      * ``expired``     — marked expired (published=-1), or an unmarked
-        published=0 row whose parsed expiry has passed
-      * ``dedup_suppressed`` — same code exists on a higher-priority server
-      * ``publishable``  — would have been returned by get_unpublished_codes()
-      * ``total``        — every row in the table regardless of state
-
-    Logs the breakdown at INFO level. Failures are caught and logged at
-    WARNING — the helper must never raise into the cycle.
-    """
+    """Log why the publish queue is empty over the last 30 days."""
     try:
         conn = db.get_connection()
-        # Window the rows to recent ones so the diagnostic stays cheap on
-        # long-running installs. The bot only acts on the not-yet-published
-        # set; everything older than 30 days is irrelevant for the "why is
-        # the queue empty" question.
-        from datetime import datetime, timedelta
-
-        cutoff = (
-            datetime.now(UTC).replace(tzinfo=None)
-            - timedelta(days=30)
-        ).isoformat()
-        # t_2b0f061a: also pull publish_state so the breakdown can show
-        # how many rows are baseline_suppressed (cold-start gate) — the
-        # operator needs to see this when the publishable count is zero
-        # and the suppression count is non-zero, so they can confirm
-        # the cold-start gate is doing its job.
+        cutoff = (datetime.now(UTC).replace(tzinfo=None) - timedelta(days=30)).isoformat()
         rows = conn.execute(
             """
             SELECT id, code, server, published, expiry_parsed, publish_state
@@ -226,65 +134,35 @@ def _log_publishable_queue_breakdown(
         conn.close()
 
         total = len(rows)
-        # SQLite's CURRENT_TIMESTAMP is UTC (no tz suffix), so plain string
-        # compare works for ISO-8601 timestamps stored by insert_extracted_code.
-        now_iso = datetime.now(UTC).replace(tzinfo=None).isoformat()
+        now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S")
         expired = sum(
             1 for r in rows
             if r["published"] == -1
             or (
                 r["published"] == 0
                 and r["expiry_parsed"]
-                and str(r["expiry_parsed"]) < now_iso
+                and str(r["expiry_parsed"]).replace("T", " ")[:19] <= now_utc
             )
         )
-        # t_2b0f061a: baseline_suppressed count — rows tagged
-        # publish_state='baseline_suppressed' that are still published=0.
-        # Expected to be non-zero only right after a fresh DB / checkpoint
-        # wipe; in steady state this should be 0.
         suppressed = sum(
             1 for r in rows
             if r["published"] == 0
             and r["publish_state"]
             and str(r["publish_state"]) != "new"
         )
-        # Dedup suppression: a row is suppressed if there is another row
-        # for the same code on a strictly-higher-priority server.
-        _SERVER_RANK = {"JP": 3, "GL": 2, "EN": 2, "TW": 1}
-        codes_by_str: dict[str, list[str]] = {}
-        for r in rows:
-            codes_by_str.setdefault(r["code"], []).append((r["server"] or "").upper())
-        suppressed_codes: set[int] = set()
-        for code, servers in codes_by_str.items():
-            if len(servers) < 2:
-                continue
-            max_rank = max(_SERVER_RANK.get(s, 0) for s in servers)
-            for r in rows:
-                if r["code"] != code:
-                    continue
-                if r["published"] == 0 and _SERVER_RANK.get((r["server"] or "").upper(), 0) < max_rank:
-                    suppressed_codes.add(r["id"])
-        dedup_suppressed = len(suppressed_codes)
-        publishable = len(unpublished)
         already_published = sum(1 for r in rows if r["published"] == 1)
         logger.info(
             "No unpublished codes to publish. "
             "Queue breakdown (last 30d): publishable=%d, expired=%d, "
-            "suppressed=%d, dedup_suppressed=%d, already_published=%d, total=%d",
-            publishable, expired, suppressed, dedup_suppressed, already_published, total,
+            "suppressed=%d, already_published=%d, total=%d",
+            len(unpublished), expired, suppressed, already_published, total,
         )
-    except Exception as exc:  # noqa: BLE001  # observability must never break the cycle
+    except Exception as exc:  # noqa: BLE001
         logger.warning("Queue breakdown logging failed: %s", exc)
 
 
 def _summarize_bahamut_checkpoint(update: dict) -> str:
-    """Return a bounded Bahamut checkpoint summary for production logs.
-
-    The complete checkpoint, including the cumulative baseline envelope, is
-    still persisted to SQLite. Logging every row duplicates that durable state
-    and grows without bound, so the log surface is restricted to operational
-    identity and counts.
-    """
+    """Return a bounded Bahamut checkpoint summary for logs."""
     has_semantic_sha = bool(update.get("last_seen_code_payload_sha256"))
     semantic_sha = str(
         update.get("last_seen_code_payload_sha256")
@@ -298,412 +176,73 @@ def _summarize_bahamut_checkpoint(update: dict) -> str:
     rows = raw_rows if isinstance(raw_rows, list) else []
     counts = {"TW": 0, "JP": 0, "GL": 0}
     for row in rows:
-        if not isinstance(row, dict):
-            continue
-        server = str(row.get("server") or "").upper()
-        if server in counts:
-            counts[server] += 1
-
+        if isinstance(row, dict):
+            srv = str(row.get("server") or "").upper()
+            if srv in counts:
+                counts[srv] += 1
     server_dates = update.get("server_update_dates")
-    date_parts = []
-    if isinstance(server_dates, dict):
-        for server in ("TW", "JP", "GL"):
-            value = str(server_dates.get(server) or "unknown")[:16]
-            date_parts.append(f"{server}:{value}")
-
+    date_parts = (
+        [f"{s}:{str(server_dates.get(s) or 'unknown')[:16]}" for s in ("TW", "JP", "GL")]
+        if isinstance(server_dates, dict)
+        else []
+    )
     dates_summary = ",".join(date_parts) if date_parts else "unknown"
     fetched_at = str(update.get("fetched_at") or "unknown")[:40]
     http_status = str(update.get("http_status") or "unknown")[:12]
     return (
         f"transport={transport} {sha_label}={semantic_sha} baseline_rows={len(rows)} "
         f"(TW={counts['TW']} JP={counts['JP']} GL={counts['GL']}) "
-        f"server_dates={dates_summary} http_status={http_status} "
-        f"fetched_at={fetched_at}"
+        f"server_dates={dates_summary} http_status={http_status} fetched_at={fetched_at}"
     )
-
-
-# ── t_205d2a14 B1 — cold-start health check payload ─────────────────────
-#
-# Per t_205d2a14 Blocker 1, the cold-start health check post must:
-#   1. Use a real first-valid code (DB or fixture) — no HEALTH* synthetic
-#      placeholder. Synthetic codes hide regressions that only show up
-#      against real input.
-#   2. Be wrapped through the existing publisher path so dry-run writes a
-#      publish_attempts row and live mode calls Bluesky.
-#   3. Lead the post text with the literal marker ``[Health Check OK]``
-#      so an operator watching the Bluesky feed can tell the post apart
-#      from a normal code drop.
-#
-# These two module-level helpers (1) build the post text from a real
-# extracted_codes row, and (2) locate a real row to format. The
-# CodeBot method that actually publishes the post is defined further
-# down so it can use the rest of the orchestrator's runtime state.
-
-
-def _format_cold_start_health_post(real_entry: dict) -> str:
-    """
-    Format a real first-valid code into a ``[Health Check OK]`` post.
-
-    Per t_ceabcaf6 (code bot v1.0 Step 1-4 format rewrite):
-    the cold-start health check post uses the SAME v1.0 compact skeleton
-    as a normal Step 7 post — the only difference is the literal
-    ``[Health Check OK]`` prefix on the first line. There is no
-    single-code legacy fallback for product posts.
-
-    t_7c3c24b1 B2 (cold-start health check 範例標示): the first three
-    lines are a fixed disclaimer so a casual reader of the Bluesky
-    feed can tell this is a system health-check post, not a new
-    redeem-code announcement. The compact formatter still produces
-    the same v1.0 skeleton as a real Step 7 post — any code shown
-    below the disclaimer IS the real first-valid code from the DB,
-    not a new drop. Concretely:
-
-      * Line 1: ``[Health Check OK — System Test]``
-      * Line 2: explicit "this is a system health-check post" sentence.
-      * Line 3: explicit "any code shown is an example sample" sentence.
-      * Line 4+: the normal v1.0 compact formatter output (one real
-        code from the DB).
-
-    The body is the output of :func:`format_cross_server_composite_post`
-    on the single real entry, so the operator sees the exact format a
-    real Step 7 cycle would produce (header, ``·code`` bullet,
-    ``Sources:`` footer, three-language hashtag set, no
-    reward/expiry/source URL leak). The ``[Health Check OK]`` marker
-    does NOT count as a synthetic code (the ``SYNTHETIC_MARKERS`` test
-    only matches all-caps tokens like ``HEALTH`` / ``HEALTHCHECK`` /
-    ``HEALTH1``).
-
-    Args:
-        real_entry: dict with at least ``code`` and ``server``; other
-            fields (reward_description, expiry_hint, source_url,
-            platform) are passed through to the compact formatter for
-            accurate ``Sources:`` label resolution but are NOT rendered
-            into the public post text (per v1.0 contract).
-
-    Returns:
-        The full post text. Caller is responsible for fitting it into
-        the 300-grapheme Bluesky budget; in practice the three-line
-        disclaimer is short enough that any code under ~200 graphemes
-        still fits with the compact skeleton overhead.
-    """
-    # t_7c3c24b1 B2: fixed three-line disclaimer prefix. The first
-    # line carries the ``[Health Check OK]`` marker (kept verbatim so
-    # existing feed scanners / SYNTHETIC_MARKERS checks still match);
-    # the second and third lines are plain English that makes the
-    # "this is a system test" intent unambiguous to a casual reader.
-    disclaimer = (
-        "[Health Check OK — System Test]\n"
-        "This is a system health-check post. "
-        "Any code shown below is an example sample, "
-        "not a new redeem-code announcement."
-    )
-    body_text, _kept, _per_server = format_cross_server_composite_post(
-        [real_entry]
-    )
-    # Defensive: if the compact formatter rejects the entry (e.g. a code
-    # that's somehow too long), fall back to a minimal system-style
-    # post that still carries the [Health Check OK] marker. The
-    # fallback also keeps the disclaimer so it never looks like a
-    # real code drop.
-    if not body_text:
-        return (
-            f"{disclaimer}\n"
-            f"No compact payload available for code={real_entry.get('code')!r}"
-        )
-    return f"{disclaimer}\n{body_text}"
-
-
-def _format_cold_start_health_status_post() -> str:
-    """
-    Build a system-status-only cold-start health check post text.
-
-    t_bcb75587: this is the fallback used when ``extracted_codes``
-    has no row that passes ``_is_likely_redeem_code`` — e.g. a
-    brand-new DB on the very first cycle, or one where every
-    extracted row was multi-token prose the LLM accidentally
-    wrote.
-
-    t_7c3c24b1 B2: the post carries the same fixed three-line
-    disclaimer as :func:`_format_cold_start_health_post` so a
-    casual reader can tell at a glance that this is a system
-    test, not a redeem-code drop. The body is a short
-    system-status message; there is deliberately NO real code
-    in the post (the status path fires when no eligible sample
-    exists).
-
-    Invariants (enforced by
-    ``tests/test_cold_start_health_check_publish.py``):
-      * Starts with ``[Health Check OK]`` so feed scanners still
-        recognise the marker.
-      * The three-line disclaimer is present (system health-check /
-        example sample / not a new redeem-code announcement).
-      * Contains no all-caps ``HEALTH*`` / ``SYNTHETIC`` tokens
-        (the ``SYNTHETIC_MARKERS`` regression test would catch
-        any leak).
-      * Contains no real redeem code-shaped token from the DB
-        (the post is system-only).
-    """
-    return (
-        "[Health Check OK — System Test]\n"
-        "This is a system health-check post. "
-        "Any code shown below is an example sample, "
-        "not a new redeem-code announcement.\n"
-        "System status: cold-start health check. "
-        "No extracted_codes sample available — the formatter "
-        "and publisher wiring is alive; this is not a redeem code drop."
-    )
-
-
-def _find_real_cold_start_health_entry() -> dict | None:
-    """
-    Locate a real extracted_codes row to format as the cold-start
-    health check payload.
-
-    Strategy (t_bcb75587, contract tightened by t_4a3ba0e4 /
-    t_7c3c24b1): query ``extracted_codes`` directly via
-    :func:`db.get_cold_start_health_sample`. This is intentionally
-    NOT the publish queue — the sample reads ``extracted_codes``
-    so the health check can render against a real row, but the
-    WHERE clause is scoped to rows the publish queue has already
-    released. Concretely, the sample is restricted to rows where
-    ``published != 0`` OR ``publish_state != 'new'``. This means
-    ``baseline_suppressed`` rows (which have left the publish
-    queue via the suppression gate) and already-published rows
-    are both eligible sample material, while publishable rows
-    (``published=0`` AND ``publish_state='new'``) are **never**
-    returned as a health-check sample — using one would put a
-    real, intended-to-be-published code into the
-    ``[Health Check OK]`` post text and risk a downstream
-    consumer silently consuming it instead of the normal Step 7
-    publish. The sample path and the publish queue must remain
-    disjoint; the no-publishable-fallback rule is the contract
-    that keeps them so. Specifically:
-
-      * **Eligibility filter (no publishable rows)**: the sample
-        only contains rows that have left the publish queue —
-        ``published != 0`` OR ``publish_state != 'new'``. This
-        is the inverse of "no publish_state filter": the filter
-        *does* exist, and it is what stops the sample from
-        colliding with the publish queue. Publishable rows
-        (``published=0`` AND ``publish_state='new'``) are
-        permanently excluded; they stay in the publish queue
-        and go through the normal Step 7 path on the next cycle.
-      * **Suppressed rows are eligible**: ``baseline_suppressed``
-        rows are exactly the rows we *do* want to surface here,
-        because they have already been removed from the publish
-        queue by the cold-start suppression gate. Allowing them
-        keeps a fresh-DB first cycle non-empty without
-        re-broadcasting anything.
-      * **Already-published rows are eligible**: a row that has
-        already been published is a valid real sample too — the
-        health-check post is a format-and-ship proof, not a
-        re-broadcast, so an already-consumed row demonstrates the
-        formatter path without touching the publish queue.
-      * Expiry filter still applies
-        (``expiry_parsed IS NULL OR expiry_parsed > datetime('now')``)
-        so the sample looks live.
-      * No cross-server dedup — the health check sample just
-        needs *any* real row; it is not a publish queue.
-
-    No publishable fallback: when no eligible row exists (a
-    brand-new DB, a DB whose only rows are still publishable, or
-    only expired rows remain), :func:`db.get_cold_start_health_sample`
-    returns ``[]`` and this helper returns ``None``. The status
-    path (:func:`_format_cold_start_health_status_post`) takes
-    over — that is the single escape hatch for the cold-start
-    post. There is no "return publishable rows anyway" or "fall
-    back to publishable rows when nothing else exists" branch;
-    do not reintroduce one in future edits.
-
-    Caller still applies ``_is_likely_redeem_code`` in Python to
-    drop any non-redeem tokens the LLM might have inserted; the
-    helper itself does not enforce that predicate so it stays a
-    thin SQL wrapper and can be reused by callers with a different
-    eligibility check.
-
-    We do NOT insert a synthetic row for the health check — that
-    would put a HEALTH-shaped placeholder into the post text and
-    violate the "no HEALTH* synthetic code" contract.
-
-    Returns:
-        A dict with at least ``id``, ``code``, ``server``, plus
-        ``post_url`` from the JOIN with ``raw_posts``, or ``None``
-        when no eligible row passes ``_is_likely_redeem_code``
-        (or the table is empty / every row is expired / every
-        row is still publishable). ``None`` covers every "no
-        usable sample" case uniformly — empty table, all-expired
-        rows, all-non-redeem-prose, or only-publishable-rows —
-        there is no re-query and no per-cause branching in the
-        caller. The single call site in
-        :meth:`_post_cold_start_health_check_if_first_success`
-        routes a ``None`` return through
-        ``self.publisher.publish_health_check_status(post_text)``
-        (the system-status fallback path) and never through
-        ``publish_health_check(code_id, post_text)``, so the
-        status path does NOT write a ``publish_attempts`` row
-        (no ``extracted_codes.id`` to key on, and inserting a
-        sentinel would violate the "no HEALTH* synthetic code"
-        contract). The sample path is the inverse: the helper
-        returns a real row → caller formats the
-        ``[Health Check OK]`` post over a real code and pushes
-        it through ``publish_health_check(code_id, post_text)``,
-        which writes a ``publish_attempts`` row keyed by
-        ``code_id``.
-    """
-    try:
-        rows = db.get_cold_start_health_sample()
-    except sqlite3.Error as exc:
-        logger.warning(
-            "Cold-start health check: db.get_cold_start_health_sample "
-            "raised %s: %s; skipping payload build",
-            type(exc).__name__, exc,
-        )
-        return None
-
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        code_value = row.get("code") or ""
-        if _is_likely_redeem_code(code_value):
-            return row
-    return None
 
 
 def _build_bounded_raw_json(post: dict) -> str | None:
-    """Build a small, bounded JSON dict from a post's P2-A raw-payload fields.
-
-    P2-A (audit F5): the full HTML/RSS body is NEVER persisted to the DB.
-    Collectors attach three diagnostic fields to each post dict:
-
-      * ``raw_payload_sha256``  — sha256 of the original raw body
-      * ``raw_payload_excerpt`` — first N chars of the raw body (bounded
-                                  by ``config.RAW_PAYLOAD_EXCERPT_MAX_CHARS``)
-      * ``raw_source_kind``     — e.g. ``"nitter_rss"`` /
-                                  ``"fetchrss_rss_xml"`` / ``"bahamut_html"``
-
-    This helper serializes those into a tight JSON string (typically
-    ~1.5 KB even for CJK content) that goes into ``raw_posts.raw_json``.
-    If the post has no raw-payload fields (e.g. legacy test fixture that
-    bypasses the collectors), returns ``None`` so the storage layer
-    leaves ``raw_json`` NULL.
-
-    Stability: the JSON shape is pinned by the regression test in
-    ``tests/test_p2a_raw_payload_observability.py``; new keys must be
-    added at the END of the dict to keep that test's assertions stable.
-    """
+    """Serialize bounded raw-payload diagnostic fields for ``raw_posts.raw_json``."""
     sha = post.get("raw_payload_sha256")
     kind = post.get("raw_source_kind")
     excerpt = post.get("raw_payload_excerpt")
     if sha is None and kind is None and excerpt is None:
         return None
-
-    import json as _json
-
     bounded: dict = {
         "source_kind": kind,
         "sha256": sha,
         "excerpt": excerpt,
     }
     if excerpt is not None:
-        # Recorded so the test can verify the cap without hard-coding
-        # config.RAW_PAYLOAD_EXCERPT_MAX_CHARS into multiple places.
         bounded["excerpt_bytes"] = len(excerpt.encode("utf-8"))
-    return _json.dumps(bounded, ensure_ascii=False)
+    return json.dumps(bounded, ensure_ascii=False)
 
 
-class _CycleComplete(Exception):
-    """Internal run_cycle() control-flow signal (B012 fix).
-
-    Raised at the "nothing to do" early-exit points inside the try body
-    (no posts collected / no publishable queue). It is caught immediately
-    by run_cycle()'s own ``except _CycleComplete`` and never propagates
-    to callers. It exists so the early exits don't need a ``return``
-    statement: a return inside the try body would be overridden by the
-    finalize logic anyway, and a return inside ``finally`` would swallow
-    BaseExceptions (KeyboardInterrupt / SystemExit).
-    """
+# ── Main orchestrator ────────────────────────────────────────────────────────
 
 
 class CodeBot:
-    """Orchestrate the full code-bot pipeline."""
+    """Orchestrate the 4-source collection -> extraction -> unified publish pipeline."""
 
     def __init__(self):
-        # Initialise DB
         db.init_db()
         logger.info("Database initialised at %s", config.DB_PATH)
 
-        self.twitter_collector = TwitterCollector()
         self.facebook_collector = FacebookCollector()
         self.bahamut_collector = BahamutCollector()
-        # t_80117418: t_89f6418c 後續 — 兩條「補充來源」collector 接好
-        # 後，CodeBot 從原本 3 條 source 擴展為 5 條（per
-        # ``main_policy.SOURCE_NAME_*``）。失敗時
-        # ``_wikiru_ok`` / ``_fandom_ok`` 維持 False，並由
-        # ``_update_checkpoints`` 統一 append
-        # ``wikiru_source_unavailable`` / ``fandom_source_unavailable``
-        # 進 ``pipeline_runs.source_unavailable``。
         self.wikiru_collector = WikiruCollector()
-        self.fandom_collector = FandomCollector()
-        # t_e99d6284: Pocket Tactics is the GL attributable-guide
-        # source selected by the Bahamut-replacement investigation.
-        # It joins the existing 5-source set as a 6th source (still
-        # ranked below the public wiki / official / Wikiru / Fandom
-        # tier for the same-cycle reconciliation).
-        self.pockettactics_collector = PocketTacticsCollector()
+        self.reddit_collector = RedditCollector()
         self.llm_filter = LLMFineFilter()
         self.publisher = BlueskyPublisher()
 
-        # Pipeline run id — None until a cycle starts
         self._run_id: int | None = None
-
-        # Collector success tracking for fail-closed checkpoint updates (spec §5.3)
-        self._twitter_ok: bool = False
         self._facebook_ok: bool = False
         self._bahamut_ok: bool = False
-        # Last collector diagnostic is in-memory cycle state only. It lets
-        # production probes distinguish a fail-closed empty return from a
-        # healthy empty source without mutating the prior checkpoint.
         self._bahamut_error: str | None = None
-        # t_80117418: 兩條「補充來源」對應的 ok 旗標。預設 False，
-        # 由 ``_collect_wikiru`` / ``_collect_fandom`` 開頭 reset，
-        # 成功後設 True。read by ``_update_checkpoints`` 走
-        # ``main_policy.compute_source_unavailable_tags(...,
-        # wikiru_ok=, fandom_ok=)`` 決定是否要 append
-        # ``wikiru_source_unavailable`` / ``fandom_source_unavailable``。
         self._wikiru_ok: bool = False
-        self._fandom_ok: bool = False
-        # t_e99d6284: Pocket Tactics 同樣有 ok 旗標。預設 False，
-        # ``_collect_pockettactics`` 開頭 reset；成功後設 True。
-        # ``_update_checkpoints`` 根據旗標決定是否 append
-        # ``pockettactics_source_unavailable``。
-        self._pockettactics_ok: bool = False
-        # H1: per-server Nitter outage signal set by ``_collect_twitter``
-        # from the 4-tuple ``fetch_recent_tweets`` return. Read by
-        # ``_update_checkpoints`` to emit
-        # ``nitter_GL_source_unavailable`` / ``nitter_JP_source_unavailable``
-        # into ``pipeline_runs.source_unavailable``. Reset to ``[]`` at
-        # the top of every cycle so a stale signal from a previous
-        # cycle cannot leak.
-        self._twitter_unavailable_servers: list[str] = []
-
-        # Health check state (t_f8b16b11 Blocker 2 / F3): the first run_cycle()
-        # in this process publishes a one-shot health check post so the
-        # operator can confirm the formatter path is wired into the live
-        # pipeline. Persisted across restarts via the settings table so
-        # every fresh container publishes exactly one health check, never
-        # spam.
-        self._health_check_already_published: bool = db.get_setting(
-            "health_check_posted_v1", "0"
-        ) == "1"
+        self._reddit_ok: bool = False
+        self._source_unavailable: list[str] = []
 
     def run_cycle(self) -> bool:
-        """
-        Execute one full collection→filter→extract→publish cycle.
+        """Execute one full collection -> extraction -> expire -> publish cycle.
 
-        Returns:
-            True if the cycle completed without errors; False otherwise.
-            Callers (e.g. smoke-test scripts) should check this return value
-            and exit non-zero on False so failures are not reported as success.
+        Returns ``True`` when the cycle finishes with no recorded errors,
+        ``False`` otherwise.
         """
         run_id = db.start_pipeline_run()
         self._run_id = run_id
@@ -716,104 +255,43 @@ class CodeBot:
             "llm_batches": 0,
             "codes_inserted": 0,
             "published_count": 0,
+            "published_batches": 0,
+            "published_skipped": 0,
         }
         error_msg: str | None = None
         cycle_interrupted = False
-        # Collector source_unavailable tracking (set by _update_checkpoints)
-        self._source_unavailable: list[str] = []
-        # H1: per-server Nitter outage signal. Reset at the top of
-        # every cycle so a stale signal from a previous cycle
-        # doesn't leak into the next one — the
-        # ``_collect_twitter`` wrapper also resets it locally for
-        # defense in depth, but doing it here too means even a code
-        # path that skips ``_collect_twitter`` (e.g. an early
-        # exception) leaves the field in a known state.
-        self._twitter_unavailable_servers = []
-        # P1-A: cycle-level LLM attempt/success counters, accumulated across
-        # resume Layer 2 and in-cycle Step 5. Used by _update_llm_fail_streak
-        # to detect 3-consecutive all-LLM-fail cycles.
-        cycle_llm_attempted: int = 0
-        cycle_llm_succeeded: int = 0
+        self._source_unavailable = []
+        cycle_llm_attempted = 0
+        cycle_llm_succeeded = 0
 
-        # t_2b0f061a: pre-load the Bahamut checkpoint BEFORE the resume path
-        # so resume Layer 2 can apply the cold-start baseline suppression
-        # gate. The flag stays sticky for the whole cycle: if the checkpoint
-        # was None at the start, every Bahamut synthetic post whose codes
-        # get extracted this cycle (Step 5 + resume Layer 2) is tagged
-        # publish_state='baseline_suppressed' so it never enters the
-        # publish queue — not in this cycle, not in any future cycle.
-        # This fixes the "5YRBRF9 / GACHAGAMING1999 mislabeled as New"
-        # regression reported by Kal'tsit.
+        # Pre-load all 4 source checkpoints before resume so cold-start baseline
+        # suppression stays sticky across both resume and fresh extraction.
+        facebook_checkpoint = checkpoints.load_facebook()
         bahamut_checkpoint = checkpoints.load_bahamut()
-        # Cold-start suppression applies only when there is no valid
-        # checkpoint row at all. Legacy raw checkpoints are evidence that
-        # this evergreen source was already observed; the obsolete semantic
-        # hash is not required and must not gate this decision.
-        is_cold_start_bahamut: bool = bahamut_checkpoint is None
-        # t_7c3c24b1 B2: Wikiru JP / Fandom GL 兩條 wiki / promo page
-        # 來源同樣是 in-place edit 的長青頁面，與 Bahamut 共用同一份
-        # cold-start baseline suppression 機制。Checkpoints 由 Step 1
-        # 預載，flag 黏住整個 cycle：當 checkpoint 為 None，wikiru_jp /
-        # fandom_gl 平台的首批 code 全標 publish_state='baseline_suppressed'，
-        # reason 分別為 ``wikiru_cold_start_baseline`` /
-        # ``fandom_cold_start_baseline``。傳給 resume Layer 2，讓
-        # 上一輪 crashed-mid-extract 的 resume 也走同樣 suppression。
         wikiru_checkpoint = checkpoints.load_wikiru()
-        fandom_checkpoint = checkpoints.load_fandom()
-        # t_e99d6284: Pocket Tactics is an in-place-edit evergreen
-        # page like Bahamut / Wikiru / Fandom — same cold-start
-        # baseline-suppression mechanic applies. Load the checkpoint
-        # BEFORE the resume path so the cold-start flag is sticky for
-        # the whole cycle.
-        pockettactics_checkpoint = checkpoints.load_pockettactics()
-        is_cold_start_wikiru: bool = (wikiru_checkpoint is None)
-        is_cold_start_fandom: bool = (fandom_checkpoint is None)
-        is_cold_start_pockettactics: bool = (
-            pockettactics_checkpoint is None
-        )
+        reddit_checkpoint = checkpoints.load_reddit()
+
+        cold_start_flags = {
+            "facebook": facebook_checkpoint is None,
+            "bahamut": bahamut_checkpoint is None,
+            "wikiru_jp": wikiru_checkpoint is None,
+            "reddit_gl": reddit_checkpoint is None,
+        }
 
         try:
-            # ── Step 0: Resume — recover posts stuck at intermediate stages ─────
-            # Before collecting new posts, clear any backlog from a previous
-            # interrupted cycle. Each layer updates post state so the same post
-            # is not processed twice in one cycle.
-            # t_f8b16b11 F2: capture any LLM batch failures from the resume
-            # path BEFORE Step 5 resets the LLM filter's per-call state.
-            # t_c2fe4465: unpack the new tuple return (failures, deferred_ids).
-            # resume_failures drives fail-closed LLM error handling.
-            # resume_deferred_ids are codes resume processed this cycle but
-            # omitted due to 300-grapheme overflow — Step 7 must exclude them.
-            # t_2b0f061a: pass the cold-start flag so resume Layer 2 also
-            # applies the baseline suppression gate for Bahamut posts.
-            # Apply the same source-specific cold-start suppression in resume.
-            resume_failures, resume_deferred_ids = self._recover_incomplete_posts(
+            # ── Step 0: Resume incomplete extractions (NO publishing here) ────
+            resume_failures = self._recover_incomplete_extractions(
                 metrics,
-                is_cold_start_bahamut=is_cold_start_bahamut,
-                is_cold_start_wikiru=is_cold_start_wikiru,
-                is_cold_start_fandom=is_cold_start_fandom,
-                is_cold_start_pockettactics=is_cold_start_pockettactics,
+                cold_start_flags=cold_start_flags,
             )
-            # P1-A: accumulate LLM cycle stats from resume Layer 2 BEFORE
-            # the Step 5 call resets the LLM filter's per-call state.
-            resume_attempted = getattr(
-                self.llm_filter, "last_batches_attempted", 0
-            ) or 0
-            resume_succeeded = getattr(
-                self.llm_filter, "last_batches_succeeded", 0
-            ) or 0
+            resume_attempted = getattr(self.llm_filter, "last_batches_attempted", 0) or 0
+            resume_succeeded = getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
             cycle_llm_attempted += resume_attempted
             cycle_llm_succeeded += resume_succeeded
             metrics["llm_batches_succeeded"] = (
-                metrics.get("llm_batches_succeeded", 0)
-                + resume_succeeded
+                metrics.get("llm_batches_succeeded", 0) + resume_succeeded
             )
             if resume_failures:
-                # The resume path ran the LLM but at least one batch was
-                # lost. Surface this even if Step 5 (the in-cycle LLM
-                # call) does not run — e.g. when collectors brought back
-                # no new posts and there is nothing else to extract.
-                # Without this, a network outage during a previous cycle
-                # could leave a resume failure permanently invisible.
                 error_msg = _format_llm_batch_failure_error(
                     error_msg, resume_failures, resume_attempted,
                     prefix="llm_extraction_failed(resume)",
@@ -823,155 +301,40 @@ class CodeBot:
                 )
             else:
                 metrics["llm_batches_attempted"] = (
-                    metrics.get("llm_batches_attempted", 0)
-                    + resume_attempted
+                    metrics.get("llm_batches_attempted", 0) + resume_attempted
                 )
 
-            # ── Step 1: Load checkpoints for Twitter / Facebook (BEFORE collectors) ─
-            # t_2b0f061a: Bahamut checkpoint was already loaded above (before
-            # resume) so the cold-start flag could be computed. Re-loading
-            # here would be redundant — reuse the value.
-            # t_80117418: Wikiru / Fandom checkpoints 也在 run_cycle 開頭
-            # 載入了（為了 cold-start flag 計算）— collector 透過
-            # content sha256 比對決定要不要 emit post。Step 1 不再重複
-            # 載入，直接用 run_cycle 開頭預載的值。
-            twitter_checkpoint = checkpoints.load_twitter()
-            facebook_checkpoint = checkpoints.load_facebook()
+            # ── Step 1–2: Collect from all 4 active sources ───────────────────
+            facebook_posts, facebook_update = self._collect_facebook(facebook_checkpoint)
+            bahamut_posts, bahamut_update = self._collect_bahamut(bahamut_checkpoint)
+            wikiru_posts, wikiru_update = self._collect_wikiru(wikiru_checkpoint)
+            reddit_posts, reddit_update = self._collect_reddit(reddit_checkpoint)
 
-            # ── Step 2: Collect ──────────────────────────────────────────────
-            twitter_posts, twitter_checkpoint_update = self._collect_twitter(twitter_checkpoint)
-            facebook_posts, facebook_checkpoint_update = self._collect_facebook(facebook_checkpoint)
-            bahamut_posts, bahamut_checkpoint_update = self._collect_bahamut(bahamut_checkpoint)
-            # t_80117418: 兩條補充來源 collector 呼叫。失敗時
-            # ``_wikiru_ok`` / ``_fandom_ok`` 維持 False，wrapper 會
-            # log warning 並回 ([], None)；走原 3 條 collector
-            # fail-closed 模式。
-            wikiru_posts, wikiru_checkpoint_update = self._collect_wikiru(wikiru_checkpoint)
-            fandom_posts, fandom_checkpoint_update = self._collect_fandom(fandom_checkpoint)
-            # t_e99d6284: Pocket Tactics 6th source — collected
-            # alongside the others. ``_pockettactics_ok`` reflects a
-            # clean fetch (HTTP 200 + parser returned non-empty rows);
-            # structural drift raises ValueError from the wrapper which
-            # sets ``_pockettactics_ok = False`` so the source is
-            # marked unavailable but the cycle continues.
-            pockettactics_posts, pockettactics_checkpoint_update = (
-                self._collect_pockettactics(pockettactics_checkpoint)
-            )
-
-            # t_2b0f061a: build a set of Bahamut synthetic post_ids so Step 5
-            # can apply the cold-start baseline suppression gate per-code
-            # without an extra raw_posts lookup per extracted item. The set
-            # is empty when Bahamut produced no posts this cycle (no
-            # checkpoint update, or unchanged content) — those cycles don't
-            # need to suppress anything.
-            bahamut_post_ids: set[str] = {
-                p["id"] for p in bahamut_posts if p.get("id")
-            }
-            # t_7c3c24b1 B2: same post-id set trick for Wikiru JP /
-            # Fandom GL. The cold-start baseline suppression gate
-            # needs to know "did this code come from a Wikiru /
-            # Fandom post observed during this cold-start cycle?" —
-            # using a set keeps the lookup O(1) inside the per-code
-            # loop further down.
-            wikiru_post_ids: set[str] = {
-                p["id"] for p in wikiru_posts if p.get("id")
-            }
-            fandom_post_ids: set[str] = {
-                p["id"] for p in fandom_posts if p.get("id")
-            }
-            # t_e99d6284: same post-id set trick for Pocket Tactics
-            # GL — the cold-start baseline suppression gate needs to
-            # know "did this code come from a Pocket Tactics post
-            # observed during this cold-start cycle?".
-            pockettactics_post_ids: set[str] = {
-                p["id"] for p in pockettactics_posts if p.get("id")
-            }
-            # is_cold_start_bahamut is sticky: if the checkpoint was None at
-            # the start, this is the first observation and every newly
-            # extracted Bahamut code is a baseline candidate, not a new
-            # code. We do NOT clear the flag when the collector returns
-            # unchanged content (the cold-start is about the *first*
-            # observation of the thread, not just this cycle's delta).
-            if is_cold_start_bahamut and bahamut_checkpoint_update is not None and bahamut_post_ids:
-                logger.info(
-                    "Bahamut cold-start baseline suppression ENABLED for this cycle: "
-                    "checkpoint was None at start, %d new synthetic post(s) observed; "
-                    "extracted codes will be tagged publish_state='baseline_suppressed' "
-                    "and excluded from the publish queue.",
-                    len(bahamut_post_ids),
-                )
-            # t_7c3c24b1 B2: same log line for Wikiru / Fandom so the
-            # operator can confirm the cold-start gate fired.
-            if is_cold_start_wikiru and wikiru_checkpoint_update is not None and wikiru_post_ids:
-                logger.info(
-                    "Wikiru JP cold-start baseline suppression ENABLED for this cycle: "
-                    "checkpoint was None at start, %d new synthetic post(s) observed; "
-                    "extracted codes will be tagged publish_state='baseline_suppressed' "
-                    "and excluded from the publish queue.",
-                    len(wikiru_post_ids),
-                )
-            if is_cold_start_fandom and fandom_checkpoint_update is not None and fandom_post_ids:
-                logger.info(
-                    "Fandom GL cold-start baseline suppression ENABLED for this cycle: "
-                    "checkpoint was None at start, %d new synthetic post(s) observed; "
-                    "extracted codes will be tagged publish_state='baseline_suppressed' "
-                    "and excluded from the publish queue.",
-                    len(fandom_post_ids),
-                )
-            # t_e99d6284: same log line for Pocket Tactics so the
-            # operator can confirm the cold-start gate fired.
-            if is_cold_start_pockettactics and pockettactics_checkpoint_update is not None and pockettactics_post_ids:
-                logger.info(
-                    "Pocket Tactics GL cold-start baseline suppression ENABLED for this cycle: "
-                    "checkpoint was None at start, %d new synthetic post(s) observed; "
-                    "extracted codes will be tagged publish_state='baseline_suppressed' "
-                    "and excluded from the publish queue.",
-                    len(pockettactics_post_ids),
-                )
-
-            all_posts = twitter_posts + facebook_posts + bahamut_posts + wikiru_posts + fandom_posts + pockettactics_posts
+            all_posts = facebook_posts + bahamut_posts + wikiru_posts + reddit_posts
             metrics["posts_collected"] = len(all_posts)
             logger.info(
-                "Collected %d posts (Twitter: %d, Facebook: %d, Bahamut: %d, "
-                "Wikiru: %d, Fandom: %d, PocketTactics: %d)",
+                "Collected %d posts (Facebook: %d, Bahamut: %d, Wikiru: %d, Reddit: %d)",
                 len(all_posts),
-                len(twitter_posts), len(facebook_posts), len(bahamut_posts),
-                len(wikiru_posts), len(fandom_posts), len(pockettactics_posts),
+                len(facebook_posts),
+                len(bahamut_posts),
+                len(wikiru_posts),
+                len(reddit_posts),
             )
 
-            if not all_posts:
-                # Update source health before describing the empty result: an
-                # outage is not evidence that no upstream posts exist.
-                self._update_checkpoints(
-                    twitter_checkpoint_update,
-                    facebook_checkpoint_update,
-                    bahamut_checkpoint_update,
-                    wikiru_update=wikiru_checkpoint_update,
-                    fandom_update=fandom_checkpoint_update,
-                    pockettactics_update=pockettactics_checkpoint_update,
-                )
-                if self._source_unavailable:
-                    logger.warning(
-                        "No posts collected; source degradation=%s; cycle complete.",
-                        ",".join(dict.fromkeys(self._source_unavailable)),
-                    )
-                else:
-                    logger.info("No new posts; cycle complete.")
-                raise _CycleComplete()
-
-            # ── Step 3: Write to DB (upsert_raw_post returns inserted/duplicate) ─
-            posts_new = 0
-            posts_to_filter = []  # Only newly inserted posts go to coarse filter
+            # ── Step 3: Persist raw posts (new rows only) ─────────────────────
+            posts_to_filter: list[dict] = []
             for post in all_posts:
-                # P2-A (audit F5): wire the bounded raw-payload metadata
-                # (sha256 + excerpt + source kind) into ``raw_json`` so
-                # the row carries enough diagnostic context to debug
-                # upstream format drift without storing the full
-                # HTML/RSS body. ``_build_bounded_raw_json`` returns
-                # ``None`` for posts that bypassed the collectors
-                # (e.g. legacy test fixtures), in which case the
-                # storage layer leaves ``raw_json`` NULL.
-                raw_json = _build_bounded_raw_json(post)
+                baseline_reason = _baseline_reason_for_platform(
+                    post.get("platform", ""),
+                    cold_start_flags,
+                )
+                # Explicit 3-state persistence on raw_posts.baseline_suppressed_reason:
+                #   non-empty str -> cold-start baseline post
+                #   ""            -> explicitly classified non-baseline post
+                #   NULL          -> legacy pre-migration / unclassified row
+                persisted_baseline_marker = (
+                    baseline_reason if baseline_reason is not None else ""
+                )
                 result = db.upsert_raw_post(
                     post_id=post["id"],
                     server=post["server"],
@@ -982,300 +345,124 @@ class CodeBot:
                     is_retweet=post.get("is_retweet", False),
                     has_image=post.get("has_image", False),
                     url=post.get("url"),
-                    raw_json=raw_json,
+                    raw_json=_build_bounded_raw_json(post),
+                    baseline_suppressed_reason=persisted_baseline_marker,
+                    ingested_run_id=run_id,
                 )
                 if result.get("inserted"):
-                    posts_new += 1
-                    posts_to_filter.append(post)
-            metrics["posts_new"] = posts_new
+                    post_copy = dict(post)
+                    post_copy["baseline_suppressed_reason"] = persisted_baseline_marker
+                    post_copy["ingested_run_id"] = run_id
+                    posts_to_filter.append(post_copy)
+            metrics["posts_new"] = len(posts_to_filter)
 
-            if not posts_to_filter:
-                logger.info("No new posts to filter; cycle complete.")
-                # Still update checkpoints if collectors succeeded (no new posts is not a failure)
-                # t_80117418: 5 條來源全部帶入。
-                # t_e99d6284: 6 條來源 — 帶上 pockettactics_update。
-                self._update_checkpoints(
-                    twitter_checkpoint_update,
-                    facebook_checkpoint_update,
-                    bahamut_checkpoint_update,
-                    wikiru_update=wikiru_checkpoint_update,
-                    fandom_update=fandom_checkpoint_update,
-                    pockettactics_update=pockettactics_checkpoint_update,
-                )
-                raise _CycleComplete()
+            # ── Step 4–5: Coarse filter -> LLM extraction -> persist ──────────
+            if posts_to_filter:
+                candidates: list[dict] = []
+                for post in posts_to_filter:
+                    cf = coarse_filter(
+                        text=post["text"],
+                        is_retweet=post.get("is_retweet", False),
+                        has_image=post.get("has_image", False),
+                        platform=post.get("platform", ""),
+                    )
+                    db.upsert_coarse_filter_result(
+                        post_id=post["id"],
+                        score=cf["score"],
+                        signals=cf["matched_signals"],
+                        passed=cf["passed"],
+                    )
+                    if cf["verdict"] == "passed":
+                        candidates.append(post)
 
-            # ── Step 4: Coarse filter (newly inserted posts only — no duplicates) ───
-            candidates = []
-            for post in posts_to_filter:
-                result = coarse_filter(
-                    text=post["text"],
-                    is_retweet=post.get("is_retweet", False),
-                    has_image=post.get("has_image", False),
-                    platform=post.get("platform", ""),
-                )
-                db.upsert_coarse_filter_result(
-                    post_id=post["id"],
-                    score=result["score"],
-                    signals=result["matched_signals"],
-                    passed=result["passed"],
-                )
-                if result["verdict"] == "passed":
-                    candidates.append(post)
-                    logger.debug("  PASS: %s (score=%d) — %.80s", post["id"], result["score"], post["text"])
-                else:
-                    logger.debug("  %s: %s (score=%d)", result["verdict"], post["id"], result["score"])
-
-            metrics["posts_coarse_passed"] = len(candidates)
-            logger.info(
-                "Coarse filter: %d passed, %d held/discarded",
-                len(candidates), len(posts_to_filter) - len(candidates),
-            )
-
-            # ── Step 5: LLM extraction ─────────────────────────────────────────
-            # Every collected post reaches the source-specific LLM prompt.
-            # No deterministic code parser runs before the model.
-            llm_candidates = list(candidates)
-            extracted = (
-                self.llm_filter.extract_codes(llm_candidates)
-                if llm_candidates else []
-            )
-            all_extracted = list(extracted)
-
-            metrics["llm_batches"] = (
-                getattr(self.llm_filter, "_batches_count", 0)
-                if llm_candidates else 0
-            )
-            failed = (
-                getattr(self.llm_filter, "last_extraction_failures", []) or []
-                if llm_candidates else []
-            )
-            attempted = (
-                getattr(self.llm_filter, "last_batches_attempted", 0) or 0
-                if llm_candidates else 0
-            )
-            succeeded = (
-                getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
-                if llm_candidates else 0
-            )
-            llm_input_posts = (
-                int(getattr(
-                    self.llm_filter, "last_llm_input_posts",
-                    len(llm_candidates),
-                ) or 0)
-                if llm_candidates else 0
-            )
-            llm_result_rows = (
-                int(getattr(
-                    self.llm_filter, "last_llm_result_rows", len(extracted),
-                ) or 0)
-                if llm_candidates else 0
-            )
-            cycle_llm_attempted += attempted
-            cycle_llm_succeeded += succeeded
-            metrics["llm_input_posts"] = llm_input_posts
-            metrics["llm_rows"] = llm_result_rows
-            logger.info(
-                "Step 5 LLM extraction: rows=%d for %d input posts "
-                "(batches: %d/%d succeeded, %d failed)",
-                llm_result_rows, llm_input_posts,
-                succeeded, attempted, len(failed),
-            )
-            if failed:
-                error_msg = _format_llm_batch_failure_error(
-                    error_msg, failed, attempted,
-                    prefix="llm_extraction_failed",
-                    logger=logger,
-                    metrics=metrics,
-                    source="Step 5",
+                metrics["posts_coarse_passed"] += len(candidates)
+                logger.info(
+                    "Coarse filter: %d passed, %d held/discarded",
+                    len(candidates),
+                    len(posts_to_filter) - len(candidates),
                 )
 
-            # t_a212d9d6 Fix #1 + #2 + #4: shared extraction persistence.
-            # The sequence (trusted post context, observation flattening,
-            # global reconciliation, canonical insert, loser provenance) lives in
-            # ``pipeline.extraction_persistence.persist_extractions``.
-            # Pre-compute cold-start suppression reason for each
-            # post_id so the insert loop stays flat.
-            cold_start_suppression: dict[str, str] = {}
-            if is_cold_start_bahamut and bahamut_post_ids:
-                for pid in bahamut_post_ids:
-                    cold_start_suppression[pid] = "bahamut_cold_start_baseline"
-            if is_cold_start_wikiru and wikiru_post_ids:
-                for pid in wikiru_post_ids:
-                    cold_start_suppression[pid] = "wikiru_cold_start_baseline"
-            if is_cold_start_fandom and fandom_post_ids:
-                for pid in fandom_post_ids:
-                    cold_start_suppression[pid] = "fandom_cold_start_baseline"
-            if is_cold_start_pockettactics and pockettactics_post_ids:
-                for pid in pockettactics_post_ids:
-                    cold_start_suppression[pid] = "pockettactics_cold_start_baseline"
+                if candidates:
+                    extracted = self.llm_filter.extract_codes(candidates)
+                    metrics["llm_batches"] += getattr(self.llm_filter, "_batches_count", 0)
+                    failed = getattr(self.llm_filter, "last_extraction_failures", []) or []
+                    attempted = getattr(self.llm_filter, "last_batches_attempted", 0) or 0
+                    succeeded = getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
+                    cycle_llm_attempted += attempted
+                    cycle_llm_succeeded += succeeded
+                    metrics["llm_input_posts"] = int(
+                        getattr(self.llm_filter, "last_llm_input_posts", len(candidates)) or 0
+                    )
+                    metrics["llm_rows"] = int(
+                        getattr(self.llm_filter, "last_llm_result_rows", len(extracted)) or 0
+                    )
+                    logger.info(
+                        "Step 5 LLM extraction: rows=%d for %d input posts "
+                        "(batches: %d/%d succeeded, %d failed)",
+                        metrics["llm_rows"],
+                        metrics["llm_input_posts"],
+                        succeeded,
+                        attempted,
+                        len(failed),
+                    )
+                    if failed:
+                        error_msg = _format_llm_batch_failure_error(
+                            error_msg, failed, attempted,
+                            prefix="llm_extraction_failed",
+                            logger=logger,
+                            metrics=metrics,
+                            source="Step 5",
+                        )
 
-            persist_result = persist_extractions(
-                all_extracted,
-                fallback_raw_posts=list(all_posts),
-                cold_start_suppression=cold_start_suppression,
-                resume=False,
-            )
+                    cold_start_suppression = _build_cold_start_suppression(
+                        candidates, cold_start_flags
+                    )
+                    if cold_start_suppression:
+                        logger.info(
+                            "Cold-start baseline suppression active for %d post(s): %s",
+                            len(cold_start_suppression),
+                            sorted(set(cold_start_suppression.values())),
+                        )
 
-            metrics["codes_inserted"] += persist_result.inserted
-            # Durable completion is written only after persistence succeeds;
-            # diagnostic LLM attempts alone must never suppress resume.
-            db.mark_llm_post_completions(
-                getattr(self.llm_filter, "completed_post_ids", set())
-            )
+                    persist_result = persist_extractions(
+                        extracted,
+                        fallback_raw_posts=list(all_posts),
+                        cold_start_suppression=cold_start_suppression,
+                        resume=False,
+                    )
+                    metrics["codes_inserted"] += persist_result.inserted
+                    db.mark_llm_post_completions(
+                        getattr(self.llm_filter, "completed_post_ids", set())
+                    )
 
-            # ── Step 6: Expire old codes ──────────────────────────────────────
+            # ── Step 6: Expire past codes ─────────────────────────────────────
             db.mark_expired_codes()
 
-            # ── Step 7: Publish new codes ──────────────────────────────────────
-            # Per t_ff9c5090 Fix A: one cross-server composite post per cycle.
-            # All unpublished codes from all servers go into a single
-            # format_cross_server_composite_post() call. Each server gets a
-            # named section ([TW], [JP], [GL]). If the combined post exceeds
-            # 300 graphemes, trailing codes are dropped (fail-closed — they
-            # stay unpublished this cycle and can retry next cycle).
-            #
-            # Fallback (cross-server None): route through the per-server
-            # composite builder so single-path semantics are preserved
-            # (the single path only applies when composite doesn't work).
-            #
-            # t_00632196 R2: when resume Layer 3 already attempted publication
-            # and overflowed in this cycle (resume_deferred_ids is non-empty),
-            # Step 7 is SKIPPED entirely. The "one publish_batch per
-            # run_cycle" invariant requires exactly one publish_batch when
-            # resume had overflow. Same-cycle new codes (Step 5 inserts) stay
-            # unpublished and are picked up by resume as backlog next cycle,
-            # where they can be batched together with the previous overflow
-            # leftovers. This produces fewer, denser posts at the cost of one
-            # cycle of latency for the new code.
-            unpublished = db.get_unpublished_codes()
-            if resume_deferred_ids:
-                deferred_new_codes = [e for e in unpublished if e["id"] not in resume_deferred_ids]
-                logger.info(
-                    "Step 7: SKIPPED — resume overflowed %d code(s) in this "
-                    "cycle (resume_deferred_ids=%s); deferring %d same-cycle "
-                    "new code(s) (post_ids=%s) to next cycle for unified "
-                    "batch. publish_batch NOT called from Step 7.",
-                    len(resume_deferred_ids),
-                    sorted(resume_deferred_ids),
-                    len(deferred_new_codes),
-                    [e["post_id"] for e in deferred_new_codes],
-                )
-                metrics["step7_skipped_due_to_resume_overflow"] = len(resume_deferred_ids)
-                metrics["step7_deferred_same_cycle_new_codes"] = len(deferred_new_codes)
-                # t_00632196 R2: Step 7 itself emits no batch, so don't
-                # touch published_batches / published_singles (they may have
-                # been set by Step 7's own logic in a normal cycle, but here
-                # the elif branch is skipped so they're absent). DO NOT
-                # overwrite metrics["published_count"] either — Layer 3
-                # (resume) already incremented it for the resume partial
-                # batch. Overwriting to 0 would erase the resume publish
-                # from the cycle's record.
-                metrics.setdefault("published_batches", 0)
-                metrics.setdefault("published_singles", 0)
-                # published_skipped is the count of codes left unpublished
-                # by resume overflow (will retry next cycle). Step 7
-                # itself doesn't skip anything in this path.
-                metrics["published_skipped"] = len(resume_deferred_ids)
-            elif unpublished:
-                # Shared pure planner: cross-server composite first, then
-                # per-server compact fallback. Omitted entries are always
-                # structured (plan.skipped with stable reasons).
-                plan = build_publish_plan(unpublished)
-                if plan.skipped:
-                    if plan.used_fallback:
-                        # The compact-fallback path may include both
-                        # "compact_formatter_rejected_in_fallback"
-                        # (formatter returned None) and
-                        # "compact_fallback_omitted_due_to_300_graphemes"
-                        # (formatter returned a partial set) — surface
-                        # both in the breakdown so on-call engineers can
-                        # tell which mechanism dropped the codes.
-                        reason_breakdown: dict[str, int] = {}
-                        for entry in plan.skipped:
-                            r = entry.get("reason", "unknown")
-                            reason_breakdown[r] = reason_breakdown.get(r, 0) + 1
-                        logger.warning(
-                            "Publish: %d code(s) omitted in compact-fallback "
-                            "(reason breakdown: %s); left unpublished this cycle",
-                            len(plan.skipped),
-                            reason_breakdown,
-                        )
-                    else:
-                        omitted_by_server: dict[str, int] = {}
-                        for e in plan.skipped:
-                            srv = e.get("server", "UNKNOWN")
-                            omitted_by_server[srv] = omitted_by_server.get(srv, 0) + 1
-                        logger.warning(
-                            "Publish: %d code(s) omitted due to 300-grapheme limit "
-                            "(per-server breakdown: %s); left unpublished this cycle",
-                            len(plan.skipped), omitted_by_server,
-                        )
-                if not plan.used_fallback:
-                    logger.info(
-                        "Published cross-server composite covering %d codes (servers: %s)",
-                        len(plan.batches[0][0]),
-                        list(plan.kept_servers),
-                    )
-                published_batches = 0
-                if plan.batches:
-                    published_batches = self.publisher.publish_batch(plan.batches)
-                    logger.info(
-                        "Published %d composite batch(es) covering %d codes",
-                        published_batches,
-                        sum(len(ids) for ids, _ in plan.batches),
-                    )
-                published_singles = 0
-                if plan.singles:
-                    published_singles = self.publisher.publish_new_codes(plan.singles)
-                    logger.info(
-                        "Published %d/%d single-code posts",
-                        published_singles, len(plan.singles),
-                    )
-                published_count = published_batches + published_singles
-                metrics["published_count"] = published_count
-                metrics["published_batches"] = published_batches
-                metrics["published_singles"] = published_singles
-                metrics["published_skipped"] = len(plan.skipped)
-            else:
-                # t_f8b16b11 F1: "No unpublished codes" alone is too quiet
-                # for the operator when the LLM just inserted codes that
-                # turned out to be all-expired (e.g. 5/25 expiry_hint
-                # resolved to 2026-05-25, today is 2026-06-01). The
-                # breakdown helper shows publishable / expired /
-                # dedup_suppressed / already_published / total so a
-                # human can tell at a glance whether the empty queue
-                # is expected (everything published/expired) or
-                # suspicious (newly inserted codes missing from queue).
-                _log_publishable_queue_breakdown(unpublished, logger)
+            # ── Step 7: Unified single-pass publish (backlog + fresh) ─────────
+            self._publish_pending_codes(metrics)
 
-            # ── Step 8: Update checkpoints only after ALL collectors succeeded ──
-            # Per spec §5.3: "本輪 collector 完整成功後才更新 checkpoint"
-            # t_80117418: 5 條來源（Twitter / Facebook / Bahamut / Wikiru /
-            # Fandom）一併推進，由 ``_update_checkpoints`` 內的
-            # ``decide_checkpoint_actions`` 走 5-tuple 判定哪些該 save。
-            # t_e99d6284: 6 條來源 — 帶上 pockettactics_update。
+            # ── Step 8: Per-source independent checkpoint updates ─────────────
             self._update_checkpoints(
-                twitter_checkpoint_update,
-                facebook_checkpoint_update,
-                bahamut_checkpoint_update,
-                wikiru_update=wikiru_checkpoint_update,
-                fandom_update=fandom_checkpoint_update,
-                pockettactics_update=pockettactics_checkpoint_update,
+                facebook_update,
+                bahamut_update,
+                wikiru_update=wikiru_update,
+                reddit_update=reddit_update,
             )
 
-        except _CycleComplete:
-            # Early "nothing to do" exit (see _CycleComplete docstring).
-            # Fall through to the finalize path; the return value is
-            # decided after the finally block, from error_msg.
-            pass
+            if not all_posts:
+                if self._source_unavailable:
+                    logger.info(
+                        "No posts collected; source degradation=%s",
+                        ",".join(dict.fromkeys(self._source_unavailable)),
+                    )
+                else:
+                    logger.info("No new posts; cycle complete.")
 
         except Exception as exc:
             error_msg = f"{type(exc).__name__}: {exc}"
             logger.exception("Cycle failed")
 
         except BaseException as exc:
-            # KeyboardInterrupt/SystemExit must propagate after the finally
-            # block, but the durable run record must not claim success.
             cycle_interrupted = True
             detail = str(exc)
             error_msg = type(exc).__name__ + (f": {detail}" if detail else "")
@@ -1283,72 +470,34 @@ class CodeBot:
             raise
 
         finally:
-            # ── Step 9: Finish pipeline run (always) ──────────────────────────
-            # P1-D: source_unavailable is now a structured, machine-readable
-            # comma-separated tag list (e.g. "twitter_source_unavailable,
-            # bahamut_source_unavailable"). The human-readable summary
-            # stays in ``error`` so on-call engineers can still read the
-            # failure mode at a glance. Source-only failures (with fallback
-            # OK) are recorded as source_unavailable but do NOT flip
-            # pipeline status to "failed" (P1-C fallback-aware health).
             unique_sources = list(dict.fromkeys(self._source_unavailable))
-            # P3-A: server_health_fail 判定改呼叫 main_policy.has_server_health_fail。
-            # 行為等價於原 `any(s in unique_sources for s in ("nitter_and...",
-            # "facebook_and..."))`，但 tag 集中於 main_policy 模組，方便後續審計。
             server_health_fail = has_server_health_fail(unique_sources)
-            # P1-D: keep the human-readable summary in ``error`` for any
-            # source failure — single source outages are not fatal but
-            # MUST be visible. Idempotent so re-entry can't double-append.
             for tag in unique_sources:
                 if not error_msg or tag not in error_msg:
                     error_msg = (error_msg + "; " if error_msg else "") + tag
             if server_health_fail and (not error_msg or TAG_SERVER_HEALTH_FAIL not in error_msg):
                 error_msg = (error_msg + "; " if error_msg else "") + TAG_SERVER_HEALTH_FAIL
-            # P1-A: 3-consecutive all-LLM-fail cycles trigger a one-shot
-            # alarm. The streak counter lives in app_settings so it
-            # survives container restarts; a single LLM success resets
-            # it. The alarm only flips pipeline status to "failed" on
-            # the cycle that crosses the threshold — subsequent
-            # all-fail cycles keep the alarm on but don't keep flipping
-            # status (the smoke script would get spammed otherwise).
+
             try:
                 llm_streak, llm_should_alarm = _update_llm_fail_streak(
                     cycle_llm_attempted, cycle_llm_succeeded
                 )
-            except Exception as streak_exc:
+            except Exception as streak_exc:  # noqa: BLE001
                 logger.warning("LLM fail streak update failed (non-fatal): %s", streak_exc)
                 llm_streak, llm_should_alarm = 0, False
+
             if llm_should_alarm:
                 logger.error(
-                    "P1-A alarm: LLM has failed for %d consecutive cycles "
-                    "(threshold=%d). Recording llm_fail_count=%d and flipping "
-                    "pipeline status to 'failed'.",
-                    llm_streak, getattr(config, "LLM_FAIL_ALARM_THRESHOLD", 3), llm_streak,
+                    "LLM alarm: failed for %d consecutive cycles (threshold=%d)",
+                    llm_streak, getattr(config, "LLM_FAIL_ALARM_THRESHOLD", 3),
                 )
                 if not error_msg or f"llm_fail_count={llm_streak}" not in error_msg:
                     error_msg = (error_msg + "; " if error_msg else "") + f"llm_fail_count={llm_streak}"
-            # P1-C: status='failed' ONLY for fatal conditions:
-            #   * server_health_fail  — both upstream and Bahamut
-            #     fallback are unavailable
-            #   * llm_should_alarm    — 3 consecutive all-LLM-fail cycles
-            #     (P1-A)
-            #   * llm_extraction_failed (F2 contract) — any LLM batch
-            #     loss makes the cycle's primary extraction objective
-            #     incomplete; the status must reflect that. This
-            #     preserves the F2 test_f2_fail_closed contract.
-            #   * cycle_interrupted — KeyboardInterrupt/SystemExit still
-            #     propagate, but the durable run must not be marked done.
-            # Single source_unavailable alone (e.g. Facebook with
-            # Bahamut OK) is NOT fatal — status stays 'done'.
-            llm_extraction_failed = bool(error_msg) and (
-                "llm_extraction_failed" in error_msg
-            )
-            # P3-A: 將 pipeline_failed 判定改呼叫 main_policy helper。
+
+            llm_extraction_failed = bool(error_msg) and ("llm_extraction_failed" in error_msg)
             pipeline_failed = cycle_interrupted or should_pipeline_status_fail(
                 server_health_fail, llm_should_alarm, llm_extraction_failed,
             )
-            # P1-D: write the source_unavailable list to the dedicated
-            # column. error remains the human-readable summary.
             db.finish_pipeline_run(
                 run_id,
                 "failed" if pipeline_failed else "done",
@@ -1356,7 +505,6 @@ class CodeBot:
                 error_msg,
                 source_unavailable=",".join(unique_sources) if unique_sources else None,
             )
-            # ── Step 10: Raw data cleanup (always, even on failure) ────────────
             try:
                 cleanup_stats = db.cleanup_raw_data()
                 if cleanup_stats["raw_json_cleared"] or cleanup_stats["llm_attempts_cleared"]:
@@ -1365,128 +513,177 @@ class CodeBot:
                         cleanup_stats["raw_json_cleared"],
                         cleanup_stats["llm_attempts_cleared"],
                     )
-            except Exception as cleanup_exc:
+            except Exception as cleanup_exc:  # noqa: BLE001
                 logger.warning("cleanup_raw_data() failed (non-fatal): %s", cleanup_exc)
             logger.info("=== Cycle complete (run_id=%d, error=%s) ===", run_id, error_msg)
 
-        # Fail-closed: return False if any error was recorded. P1-C
-        # changed the meaning of "fatal" — only server_health_fail and
-        # the 3-cycle LLM alarm flip pipeline status to "failed", but
-        # smoke still needs to alert on any visible error (single
-        # source outage, etc.). The error_msg column is the single
-        # source of truth for "did anything go wrong this cycle".
-        #
-        # B012 fix: this return lives AFTER the try/except/finally,
-        # not inside ``finally``. A return inside ``finally`` would
-        # silently swallow BaseExceptions (KeyboardInterrupt /
-        # SystemExit) raised mid-cycle. From here, those still run the
-        # finalize + cleanup above and then propagate normally; the
-        # Exception path and the clean path return exactly as before.
         return error_msg is None
+
+    # ── Step 7 unified publisher ──────────────────────────────────────────────
+
+    def _publish_pending_codes(self, metrics: dict) -> None:
+        """Plan and publish pending eligible codes once per cycle."""
+        unpublished = db.get_unpublished_codes()
+        if not unpublished:
+            _log_publishable_queue_breakdown(unpublished, logger)
+            return
+
+        max_batches = max(1, int(getattr(config, "PUBLISH_MAX_BATCHES_PER_CYCLE", 1)))
+        plan = build_publish_plan(unpublished, max_batches=max_batches)
+        metrics["published_skipped"] = len(plan.skipped)
+
+        if plan.skipped:
+            reason_breakdown: dict[str, int] = {}
+            for entry in plan.skipped:
+                reason = entry.get("reason", "unknown")
+                reason_breakdown[reason] = reason_breakdown.get(reason, 0) + 1
+            logger.warning(
+                "Publish planner skipped/deferred %d code(s): %s",
+                len(plan.skipped),
+                reason_breakdown,
+            )
+
+        if not plan.batches:
+            logger.info("Publish planner produced 0 publishable batches this cycle.")
+            return
+
+        published_batches = self.publisher.publish_batch(plan.batches)
+        planned_codes = sum(len(ids) for ids, _ in plan.batches)
+        metrics["published_batches"] = published_batches
+        metrics["published_count"] = published_batches
+
+        mode_label = "dry-run" if config.PUBLISH_DRY_RUN else "live"
+        logger.info(
+            "Publish (%s): %d/%d batch(es) completed (planned_codes=%d, servers=%s, deferred=%d)",
+            mode_label,
+            published_batches,
+            len(plan.batches),
+            planned_codes,
+            list(plan.kept_servers),
+            len(plan.deferred_ids),
+        )
+
+    # ── Step 0 extraction resume ──────────────────────────────────────────────
+
+    def _recover_incomplete_extractions(
+        self,
+        metrics: dict,
+        *,
+        cold_start_flags: dict[str, bool] | None = None,
+    ) -> list[dict]:
+        """Recover raw posts stuck before coarse filter or LLM completion.
+
+        Publishing is intentionally NOT performed here — Step 7 handles all
+        unpublished codes (resume + fresh) in one unified pass.
+        """
+        flags = cold_start_flags or {}
+        recovery_failures: list[dict] = []
+        self.llm_filter.last_extraction_failures = []
+        self.llm_filter.last_batches_attempted = 0
+        self.llm_filter.last_batches_succeeded = 0
+
+        # Layer 1: raw_posts without coarse_filter_results
+        unprocessed = db.get_unprocessed_raw_posts(limit=200)
+        if unprocessed:
+            logger.info("Resume: recovering %d raw_posts without coarse filter", len(unprocessed))
+            for post in unprocessed:
+                cf = coarse_filter(
+                    text=post["text"],
+                    is_retweet=bool(post.get("is_retweet")),
+                    has_image=bool(post.get("has_image")),
+                    platform=post.get("platform", ""),
+                )
+                db.upsert_coarse_filter_result(
+                    post_id=post["id"],
+                    score=cf["score"],
+                    signals=cf["matched_signals"],
+                    passed=cf["passed"],
+                )
+                if cf["verdict"] == "passed":
+                    metrics["posts_coarse_passed"] = metrics.get("posts_coarse_passed", 0) + 1
+
+        # Layer 2: coarse-passed posts without durable llm_post_completions
+        needing_llm = db.get_coarse_passed_unprocessed(limit=200)
+        if needing_llm:
+            logger.info("Resume: sending %d unprocessed post(s) to LLM", len(needing_llm))
+            extracted = self.llm_filter.extract_codes(list(needing_llm))
+            metrics["llm_batches"] = metrics.get("llm_batches", 0) + getattr(
+                self.llm_filter, "_batches_count", 0
+            )
+            failed = getattr(self.llm_filter, "last_extraction_failures", []) or []
+            attempted = getattr(self.llm_filter, "last_batches_attempted", 0) or 0
+            succeeded = getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
+            recovery_failures = list(failed)
+            metrics["resume_llm_input_posts"] = int(
+                getattr(self.llm_filter, "last_llm_input_posts", len(needing_llm)) or 0
+            )
+            metrics["resume_llm_rows"] = int(
+                getattr(self.llm_filter, "last_llm_result_rows", len(extracted)) or 0
+            )
+            logger.info(
+                "Resume LLM extraction: rows=%d for %d input posts (batches: %d/%d succeeded, %d failed)",
+                metrics["resume_llm_rows"],
+                metrics["resume_llm_input_posts"],
+                succeeded,
+                attempted,
+                len(failed),
+            )
+            if failed:
+                logger.warning(
+                    "Resume LLM batch failures: %d/%d",
+                    len(failed),
+                    attempted,
+                )
+
+            resume_cold_start = _build_cold_start_suppression(
+                needing_llm,
+                flags,
+            )
+            resume_result = persist_extractions(
+                extracted,
+                fallback_raw_posts=list(needing_llm),
+                cold_start_suppression=resume_cold_start,
+                resume=True,
+            )
+            metrics["codes_inserted"] = metrics.get("codes_inserted", 0) + resume_result.inserted
+            db.mark_llm_post_completions(
+                getattr(self.llm_filter, "completed_post_ids", set())
+            )
+
+        return recovery_failures
+
+    # ── Step 8 checkpoint updates ─────────────────────────────────────────────
 
     def _update_checkpoints(
         self,
-        twitter_update: dict | None,
         facebook_update: dict | None,
         bahamut_update: dict | None,
         *,
         wikiru_update: dict | None = None,
-        fandom_update: dict | None = None,
-        pockettactics_update: dict | None = None,
-    ):
-        """
-        P1-C: per-source independent checkpoint updates.
-
-        Each source advances its own checkpoint based on its own success
-        state. A failure in source A no longer blocks source B from
-        advancing (audit F2 / D1: "單一來源失敗不得阻斷其他成功來源
-        checkpoint"). Source failure is still recorded in
-        ``_source_unavailable`` for observability — the caller surfaces it
-        via ``pipeline_runs.source_unavailable`` and the human-readable
-        ``error`` column.
-
-        Fallback-aware health policy lives one layer up: the
-        ``_update_checkpoints`` helper just tracks per-source availability
-        and updates what it can. Server-level health fail (only triggered
-        when upstream AND Bahamut fallback both fail for a given server)
-        is computed by ``run_cycle()`` so the source_unavailable list and
-        the ``server_health_fail`` marker stay in one place.
-
-        P3-A 輕量拆分：source_unavailable tag 計算 + checkpoint save
-        判定抽到 ``main_policy.compute_source_unavailable_tags`` 與
-        ``main_policy.decide_checkpoint_actions``。本方法保留日誌、I/O
-        副作用；只把決策邏輯換成 helper 呼叫。行為完全等價（見
-        ``tests/test_p3a_main_policy.py`` 與既有 ``test_p1c_d_health_policy``
-        端對端回歸）。
-
-        t_e99d6284: 6th source — Pocket Tactics 加入，呼叫
-        ``decide_checkpoint_actions`` 與
-        ``compute_source_unavailable_tags`` 都帶上
-        ``pockettactics_ok`` / ``pockettactics_update``。Wikiru /
-        Fandom / Pocket Tactics 三條補充來源都走相同的「非
-        upstream+fallback pair」語意 — 失效不升級為 server_health_fail。
-        """
-        twitter_failed = not self._twitter_ok
-        facebook_failed = not self._facebook_ok
-        bahamut_failed = not self._bahamut_ok
-        # t_80117418: 兩條「補充來源」對應的 failed 旗標。Wikiru /
-        # Fandom 失效時，``compute_source_unavailable_tags`` 只
-        # 單獨 append ``wikiru_source_unavailable`` /
-        # ``fandom_source_unavailable``，不參與 server_health_fail
-        # 升級條件。
-        wikiru_failed = not self._wikiru_ok
-        fandom_failed = not self._fandom_ok
-
-        # P3-A：原 inline 五段 append 改為呼叫 helper。輸出順序、tag 內容、
-        # server_health_fail 升級條件均與 P1-C / P1-D 行為完全一致。
-        # t_80117418: 兩條補充來源對應的 wikiru_ok / fandom_ok 也帶入
-        # helper；helper 內自動決定是否 append Wikiru / Fandom tag。
-        # t_e99d6284: 6th source 加入 — pockettactics_ok 一併帶入。
+        reddit_update: dict | None = None,
+    ) -> None:
+        """Advance each source checkpoint independently based on its own status."""
         for tag in compute_source_unavailable_tags(
-            self._twitter_ok, self._facebook_ok, self._bahamut_ok,
-            wikiru_ok=self._wikiru_ok, fandom_ok=self._fandom_ok,
-            pockettactics_ok=self._pockettactics_ok,
+            self._facebook_ok,
+            self._bahamut_ok,
+            wikiru_ok=self._wikiru_ok,
+            reddit_ok=self._reddit_ok,
         ):
             self._source_unavailable.append(tag)
 
-        # H1: per-server Nitter outage tags. Even when
-        # ``_twitter_ok`` is True (i.e. JP returned posts while GL
-        # was down), the dashboard should still see exactly which
-        # Nitter server degraded. The helper translates the
-        # collector's per-server signal into tags. We dedupe-append
-        # because the same tag can be present from the
-        # ``compute_source_unavailable_tags`` call above in the
-        # full-outage case (e.g. both GL and JP down → both
-        # per-server tags are valid; the coarse
-        # ``twitter_source_unavailable`` is separate).
-        for tag in compute_nitter_per_server_unavailable_tags(
-            getattr(self, "_twitter_unavailable_servers", None)
-        ):
-            if tag not in self._source_unavailable:
-                self._source_unavailable.append(tag)
-
-        # P3-A：原三段「if not X_failed and X_update is not None」改為
-        # iterate over decide_checkpoint_actions() 結果。should_save 條件
-        # 與原碼相同 (ok=True AND update is not None)；caller 仍負責
-        # save / log。
-        # t_80117418: 5 條來源 — Wikiru / Fandom 的 ok 與 update 帶入
-        # helper，caller iterate 全部 5 個 tuple 走對應的
-        # ``_save_*_checkpoint`` 與 log。
         decisions = decide_checkpoint_actions(
-            self._twitter_ok, self._facebook_ok, self._bahamut_ok,
-            twitter_update, facebook_update, bahamut_update,
-            wikiru_ok=self._wikiru_ok, fandom_ok=self._fandom_ok,
-            wikiru_update=wikiru_update, fandom_update=fandom_update,
-            # t_e99d6284: 6th source 加入。
-            pockettactics_ok=self._pockettactics_ok,
-            pockettactics_update=pockettactics_update,
+            self._facebook_ok,
+            self._bahamut_ok,
+            facebook_update,
+            bahamut_update,
+            wikiru_ok=self._wikiru_ok,
+            reddit_ok=self._reddit_ok,
+            wikiru_update=wikiru_update,
+            reddit_update=reddit_update,
         )
         for source_name, update, should_save in decisions:
             if should_save:
-                if source_name == SOURCE_NAME_TWITTER:
-                    checkpoints.save_twitter(update)
-                    logger.info("Twitter/Nitter checkpoint updated: %s", update)
-                elif source_name == SOURCE_NAME_FACEBOOK:
+                if source_name == SOURCE_NAME_FACEBOOK:
                     checkpoints.save_facebook(update)
                     logger.info("Facebook checkpoint updated: %s", update)
                 elif source_name == SOURCE_NAME_BAHAMUT:
@@ -1496,797 +693,147 @@ class CodeBot:
                         _summarize_bahamut_checkpoint(update),
                     )
                 elif source_name == SOURCE_NAME_WIKIRU:
-                    # t_80117418: Wikiru JP 的 checkpoint 推進。cursor_json
-                    # 內含 last_seen_text_sha256 / last_seen_url /
-                    # last_seen_text_snippet（per
-                    # ``WikiruCollector.fetch_recent_posts`` 契約）。
                     checkpoints.save_wikiru(update)
                     logger.info("Wikiru JP checkpoint updated: %s", update)
-                elif source_name == SOURCE_NAME_FANDOM:
-                    # t_80117418: Fandom GL 的 checkpoint 推進。cursor_json
-                    # 內含 last_seen_text_sha256 / last_seen_url /
-                    # last_seen_text_snippet（per
-                    # ``FandomCollector.fetch_recent_posts`` 契約）。
-                    checkpoints.save_fandom(update)
-                    logger.info("Fandom GL checkpoint updated: %s", update)
-                elif source_name == SOURCE_NAME_POCKETTACTICS:
-                    # t_e99d6284: Pocket Tactics GL 6th source
-                    # checkpoint 推進。cursor_json 內含
-                    # last_seen_text_sha256 / last_seen_article_modified_time
-                    # / last_seen_parser_row_count / last_seen_url
-                    # / last_seen_text_snippet（per
-                    # ``PocketTacticsCollector.fetch_recent_posts`` 契約）。
-                    checkpoints.save_pockettactics(update)
+                elif source_name == SOURCE_NAME_REDDIT:
+                    checkpoints.save_reddit(update)
                     logger.info(
-                        "Pocket Tactics GL checkpoint updated: %s", update
+                        "Reddit GL checkpoint updated: last_seen=%s seen_count=%d",
+                        update.get("last_seen_entry_id"),
+                        len(update.get("seen_entry_ids") or []),
                     )
-            elif source_name == SOURCE_NAME_TWITTER and twitter_failed:
-                # 等價於原 `elif twitter_failed: logger.warning(...)`；
-                # 沒有新貼文（update 為 None）時本來就不會有 warning。
-                logger.warning(
-                    "Twitter/Nitter checkpoint NOT advanced — source_unavailable: %s",
-                    ", ".join(self._source_unavailable),
-                )
-            elif source_name == SOURCE_NAME_FACEBOOK and facebook_failed:
-                logger.warning(
-                    "Facebook checkpoint NOT advanced — source_unavailable: %s",
-                    ", ".join(self._source_unavailable),
-                )
-            elif source_name == SOURCE_NAME_BAHAMUT and bahamut_failed:
-                logger.warning(
-                    "Bahamut checkpoint NOT advanced — source_unavailable: %s",
-                    ", ".join(self._source_unavailable),
-                )
-            elif source_name == SOURCE_NAME_WIKIRU and wikiru_failed:
-                # t_80117418: 兩條補充來源各自獨立 warning — 與 P1-C
-                # 既有的 per-source warning 對稱，但語氣刻意較弱
-                # （不參與 server_health_fail）。
-                logger.warning(
-                    "Wikiru JP checkpoint NOT advanced — source_unavailable: %s",
-                    ", ".join(self._source_unavailable),
-                )
-            elif source_name == SOURCE_NAME_FANDOM and fandom_failed:
-                logger.warning(
-                    "Fandom GL checkpoint NOT advanced — source_unavailable: %s",
-                    ", ".join(self._source_unavailable),
-                )
-
-    # ── Pipeline resume helpers ─────────────────────────────────────────────────
-
-    def _recover_incomplete_posts(
-        self,
-        metrics: dict,
-        is_cold_start_bahamut: bool = False,
-        is_cold_start_wikiru: bool = False,
-        is_cold_start_fandom: bool = False,
-        is_cold_start_pockettactics: bool = False,
-    ) -> tuple[list[dict], set[int]]:
-        """
-        Recover posts stuck at intermediate pipeline stages (spec §11 P4).
-
-        Called before fresh collector runs so that posts from a previous
-        interrupted cycle are processed before new posts enter the pipeline.
-        Each stage changes the post's state so it won't be re-picked up by
-        subsequent queries within the same cycle.
-
-        Three layers are covered:
-          1. raw_posts without coarse_filter_results  → coarse filter
-          2. coarse-passed posts without LLM attempt    → LLM extraction
-          3. extracted but unpublished codes           → publisher
-
-        Returns:
-            A list of LLM batch failure dicts (the same shape as
-            ``LLMFineFilter.last_extraction_failures``). Used by the caller
-            to fail-closed (t_f8b16b11 F2) when the resume LLM step loses
-            batches.
-
-        t_2b0f061a: ``is_cold_start_bahamut`` is True when the Bahamut
-        checkpoint was None at the start of the cycle. Layer 2 uses it to
-        apply the cold-start baseline suppression gate — every code
-        extracted from a Bahamut synthetic post during resume is tagged
-        ``publish_state='baseline_suppressed'`` so it never enters the
-        publish queue. This is essential for the case where a previous
-        cycle crashed after collecting Bahamut posts but before extracting
-        their codes: the next cycle's resume must still treat those codes
-        as baseline, not as new.
-
-        t_7c3c24b1 B2: ``is_cold_start_wikiru`` /
-        ``is_cold_start_fandom`` extend the same gate to the two wiki /
-        promo-page sources. The platform key (``wikiru_jp`` /
-        ``fandom_gl``) decides which gate fires — wikiru posts use
-        ``wikiru_cold_start_baseline``, fandom posts use
-        ``fandom_cold_start_baseline``. The bahamut gate is unchanged.
-
-        ``is_cold_start_pockettactics`` applies the same sticky gate to
-        persisted Pocket Tactics posts recovered in Layer 2. Without it,
-        an interrupted first snapshot resumes as ``publish_state='new'``
-        even though the equivalent fresh path is baseline-suppressed.
-        """
-        recovery_failures: list[dict] = []
-        # Establish an empty current-call state even when resume has no LLM
-        # candidates. run_cycle reads these counters immediately afterward;
-        # leaving a prior scheduler cycle's values here would create a false
-        # failure streak.
-        self.llm_filter.last_extraction_failures = []
-        self.llm_filter.last_batches_attempted = 0
-        self.llm_filter.last_batches_succeeded = 0
-
-        # Layer 1: raw_posts → coarse filter
-        unprocessed = db.get_unprocessed_raw_posts(limit=200)
-        if unprocessed:
-            logger.info("Resume: recovering %d raw_posts without coarse filter", len(unprocessed))
-            for post in unprocessed:
-                result = coarse_filter(
-                    text=post["text"],
-                    is_retweet=bool(post.get("is_retweet")),
-                    has_image=bool(post.get("has_image")),
-                    platform=post.get("platform", ""),
-                )
-                db.upsert_coarse_filter_result(
-                    post_id=post["id"],
-                    score=result["score"],
-                    signals=result["matched_signals"],
-                    passed=result["passed"],
-                )
-                if result["verdict"] == "passed":
-                    metrics["posts_coarse_passed"] = metrics.get("posts_coarse_passed", 0) + 1
-
-        # Layer 2: every unprocessed post goes directly to the LLM.
-        needing_llm = db.get_coarse_passed_unprocessed(limit=200)
-        if needing_llm:
-            logger.info(
-                "Resume: sending %d unprocessed post(s) directly to LLM",
-                len(needing_llm),
-            )
-            llm_candidates = list(needing_llm)
-            extracted = self.llm_filter.extract_codes(llm_candidates)
-            all_extracted = list(extracted)
-            resume_llm_input_posts = int(getattr(
-                self.llm_filter,
-                "last_llm_input_posts",
-                len(llm_candidates),
-            ) or 0)
-            resume_llm_result_rows = int(getattr(
-                self.llm_filter,
-                "last_llm_result_rows",
-                len(extracted),
-            ) or 0)
-            metrics["llm_batches"] = metrics.get("llm_batches", 0) + (
-                getattr(self.llm_filter, "_batches_count", 0)
-            )
-            failed = (
-                getattr(self.llm_filter, "last_extraction_failures", []) or []
-            )
-            attempted = (
-                getattr(self.llm_filter, "last_batches_attempted", 0) or 0
-            )
-            succeeded = (
-                getattr(self.llm_filter, "last_batches_succeeded", 0) or 0
-            )
-            recovery_failures = list(failed)
-            metrics["resume_llm_input_posts"] = resume_llm_input_posts
-            metrics["resume_llm_rows"] = resume_llm_result_rows
-            logger.info(
-                "Resume LLM extraction: rows=%d for %d input posts "
-                "(batches: %d/%d succeeded, %d failed)",
-                resume_llm_result_rows, resume_llm_input_posts,
-                succeeded, attempted, len(failed),
-            )
-            if failed:
-                logger.error(
-                    "Resume: LLM batch failures: %d/%d batches lost",
-                    len(failed), attempted,
-                )
-            # t_a212d9d6 Fix #1 + #2 + #4: shared extraction persistence
-            # (same helper as fresh Step 5). Resume Layer 2 only
-            # sees posts the prior cycle crashed on; the same
-            # baseline gate as fresh Step 5 fires per post_id.
-            # Pre-compute cold-start suppression reason for each
-            # post_id seen in the resume batch. Resume Layer 2 only
-            # sees posts the prior cycle crashed on; the same
-            # baseline gate as fresh Step 5 fires per post_id.
-            resume_cold_start: dict[str, str] = {}
-            if is_cold_start_bahamut:
-                for rp in needing_llm:
-                    if (rp.get("platform") or "").lower() == "bahamut":
-                        resume_cold_start[rp.get("id", "")] = (
-                            "bahamut_cold_start_baseline"
-                        )
-            if is_cold_start_wikiru:
-                for rp in needing_llm:
-                    if (rp.get("platform") or "").lower() == "wikiru_jp":
-                        resume_cold_start[rp.get("id", "")] = (
-                            "wikiru_cold_start_baseline"
-                        )
-            if is_cold_start_fandom:
-                for rp in needing_llm:
-                    if (rp.get("platform") or "").lower() == "fandom_gl":
-                        resume_cold_start[rp.get("id", "")] = (
-                            "fandom_cold_start_baseline"
-                        )
-            if is_cold_start_pockettactics:
-                for rp in needing_llm:
-                    if (
-                        (rp.get("platform") or "").lower()
-                        == "pockettactics_gl"
-                    ):
-                        resume_cold_start[rp.get("id", "")] = (
-                            "pockettactics_cold_start_baseline"
-                        )
-
-            resume_result = persist_extractions(
-                all_extracted,
-                fallback_raw_posts=list(needing_llm),
-                cold_start_suppression=resume_cold_start,
-                resume=True,
-            )
-
-            metrics["codes_inserted"] = (
-                metrics.get("codes_inserted", 0) + resume_result.inserted
-            )
-            # Mark only after the shared persistence call returns. If the
-            # process dies between extraction and persistence, the post stays
-            # eligible for the next resume cycle.
-            db.mark_llm_post_completions(
-                getattr(self.llm_filter, "completed_post_ids", set())
-            )
-
-        # Layer 3: extracted but unpublished → publisher
-        # Per t_fcd26825: route through the same cross-server composite path
-        # as Step 7 so a resume of N codes from a prior interrupted cycle
-        # produces exactly one cross-server composite post (not per-server
-        # composite batches that would multiply payloads and violate the
-        # "single composite post per run_cycle" invariant).
-        #
-        # t_c2fe4465 Blocker 1 fix: when cross-server composite overflow leaves
-        # some codes unpublished (cross_omitted), those IDs must be returned to
-        # the caller so Step 7 can exclude them. Otherwise the same overflow
-        # codes are picked up again in the same run_cycle, causing a second
-        # publish_batch call that violates the "one post per run_cycle" invariant.
-        unpublished = db.get_codes_needing_publish(limit=200)
-        # t_c2fe4465: resume overflow deferred IDs — codes processed by resume
-        # this cycle but omitted due to 300-grapheme overflow. Step 7 must
-        # exclude them to avoid a second publish_batch in the same run_cycle.
-        resume_deferred_ids: set[int] = set()
-        if unpublished:
-            logger.info("Resume: publishing %d unpublished codes", len(unpublished))
-            # t_fcd26825: mirror Step 7's logic — the same pure planner
-            # (pipeline/publishing.py) plans cross-server composite first,
-            # one payload total; omitted entries are structured and stay
-            # unpublished with a warning.
-            plan = build_publish_plan(unpublished)
-            if plan.skipped:
-                # t_c2fe4465: these IDs were processed by resume this cycle
-                # but omitted due to 300-grapheme overflow (or formatter
-                # rejection in fallback). Track them so Step 7 excludes
-                # them and no second publish_batch fires.
-                # t_00632196 R2: also serves as the "skip Step 7 entirely"
-                # signal — non-empty set means resume had overflow.
-                resume_deferred_ids = plan.deferred_ids
-                if plan.used_fallback:
-                    logger.warning(
-                        "Resume: skipped %d code(s) — formatter could not fit "
-                        "the full code in a 300-grapheme post; left unpublished",
-                        len(plan.skipped),
-                    )
-                else:
-                    omitted_by_server: dict[str, int] = {}
-                    for e in plan.skipped:
-                        srv = e.get("server", "UNKNOWN")
-                        omitted_by_server[srv] = omitted_by_server.get(srv, 0) + 1
-                    logger.warning(
-                        "Resume: %d code(s) omitted due to 300-grapheme limit "
-                        "(per-server breakdown: %s); left unpublished",
-                        len(plan.skipped), omitted_by_server,
-                    )
-            published_batches = 0
-            if plan.batches:
-                published_batches = self.publisher.publish_batch(plan.batches)
-                metrics["published_count"] = metrics.get("published_count", 0) + published_batches
-            published_singles = 0
-            if plan.singles:
-                published_singles = self.publisher.publish_new_codes(plan.singles)
-            metrics["published_count"] = metrics.get("published_count", 0) + published_singles
-            metrics["published_batches"] = metrics.get("published_batches", 0) + published_batches
-            metrics["published_singles"] = metrics.get("published_singles", 0) + published_singles
-            # t_fcd26825: published_skipped = omitted (cross-server) or formatter-skipped (per-server)
-            metrics["published_skipped"] = len(plan.skipped)
-
-        # t_f8b16b11 F2: return the per-call LLM failure list so the
-        # caller (run_cycle) can fail-closed when the resume LLM step
-        # lost batches. Empty list = no failures.
-        #
-        # t_c2fe4465: also return resume_deferred_ids so Step 7 can exclude
-        # codes that overflowed from resume this cycle (avoids second batch).
-        return recovery_failures, resume_deferred_ids
-
-    # ── Collector wrappers with error isolation ────────────────────────────────
-
-    def _collect_twitter(
-        self, checkpoint: dict | None
-    ) -> tuple[list[dict], dict | None]:
-        """Fetch Twitter/Nitter GL/JP posts.
-
-        Returns ``(posts, checkpoint_update)``. Twitter/Nitter
-        availability is tracked via ``self._twitter_ok``:
-
-        * ``_twitter_ok = True`` only when the collector actually
-          produced posts (or a non-empty checkpoint_update) for at
-          least one of the GL/JP accounts.
-        * ``_twitter_ok = False`` when ALL configured Nitter
-          instances (primary + fallbacks) are unavailable across
-          BOTH servers — the collector returns an ``error_label``
-          in that case so the cycle surfaces
-          ``twitter_source_unavailable`` and the caller can keep
-          the failure observable in the pipeline row.
-
-        Per-server Nitter outage (audit H1) is recorded in
-        ``self._twitter_unavailable_servers`` as a list of server
-        keys whose Nitter primary+fallbacks all failed. A partial
-        outage (one server up, one down) keeps ``_twitter_ok=True``
-        — the working server's posts flow through — but the
-        ``_update_checkpoints`` step still emits
-        ``nitter_<SERVER>_source_unavailable`` so the dashboard can
-        see exactly which server is degraded.
-
-        Pre-P1-fix bug: the collector only returned
-        ``(posts, checkpoint_update)`` and the wrapper set
-        ``_twitter_ok = True`` for any list, so a real Nitter
-        outage (collector returns ``([], None)``) was recorded as
-        a healthy cycle. See P1 audit B1 (t_fb869948).
-
-        Per-source enable flag (t_7c3c24b1 B1): when
-        ``config.ENABLE_TWITTER`` is False, the wrapper
-        short-circuits BEFORE touching the collector. It marks
-        ``_twitter_ok = True`` (the source is intentionally
-        disabled, not failing) and clears the per-server
-        outage signal, so the disabled source is treated as
-        a healthy empty result — it must NOT trigger
-        ``twitter_source_unavailable`` or any per-server
-        ``nitter_<SERVER>_source_unavailable`` tag. This lets
-        an operator turn a source off in production without
-        confusing the on-call dashboard with a fake outage.
-        """
-        self._twitter_ok = False
-        # H1: reset the per-server signal at the top of every collect
-        # so a partial outage from a previous collect attempt does
-        # NOT leak into the next cycle's source_unavailable list.
-        self._twitter_unavailable_servers = []
-        if not config.ENABLE_TWITTER:
-            # t_7c3c24b1 B1: source intentionally disabled by env
-            # flag. Treat as a healthy empty result so the rest of
-            # the cycle continues with the other 4 sources; do NOT
-            # call the collector, do NOT raise, do NOT append
-            # ``twitter_source_unavailable`` or any per-server
-            # ``nitter_<SERVER>_source_unavailable`` tag.
-            logger.info("Twitter/Nitter disabled by env (ENABLE_TWITTER=false)")
-            self._twitter_ok = True
-            return [], None
-        try:
-            result = self.twitter_collector.fetch_recent_tweets(
-                checkpoint=checkpoint
-            )
-        except Exception as exc:
-            logger.warning(
-                "Twitter/Nitter collector raised: %s — treating as empty",
-                exc,
-            )
-            return [], None
-
-        # Defensive: collector contract is 4-tuple after audit H1.
-        # Older / mocked callers may still return 2-tuple or 3-tuple,
-        # so normalise to keep the wrapper backwards-compatible with
-        # existing test monkeypatches. This mirrors the seam we
-        # already used for the 2-tuple → 3-tuple migration in P1.
-        if not isinstance(result, tuple):
-            logger.warning(
-                "Twitter/Nitter collector returned %s — treating as empty",
-                type(result).__name__,
-            )
-            return [], None
-        if len(result) == 4:
-            posts, update, error_label, unavailable_servers = result
-            # H1: capture the per-server signal. Coerce to list for
-            # the defensive contract — a buggy mock might return a
-            # tuple / set / None and we want a stable list shape for
-            # ``_update_checkpoints``.
-            if isinstance(unavailable_servers, (list, tuple)):
-                self._twitter_unavailable_servers = [
-                    str(server) for server in unavailable_servers
-                ]
-            elif unavailable_servers is None:
-                self._twitter_unavailable_servers = []
             else:
-                logger.warning(
-                    "Twitter/Nitter collector returned unavailable_servers "
-                    "of unexpected type %s — ignoring",
-                    type(unavailable_servers).__name__,
-                )
-                self._twitter_unavailable_servers = []
-        elif len(result) == 3:
-            posts, update, error_label = result
-            # 3-tuple backward-compat: ``error_label`` set means
-            # every configured Nitter account is unavailable. Mirror
-            # the new 4-tuple semantics by recording all configured
-            # server keys. Without an ``error_label`` the legacy
-            # caller had no way to signal partial outage, so we
-            # leave the per-server list empty (the
-            # ``compute_nitter_per_server_unavailable_tags`` helper
-            # safely no-ops on ``[]``).
-            if error_label:
-                self._twitter_unavailable_servers = list(
-                    config.TWITTER_ACCOUNTS.keys()
-                )
-        elif len(result) == 2:
-            posts, update = result
-            error_label = None
-        else:
-            logger.warning(
-                "Twitter/Nitter collector returned %d-tuple — treating as empty",
-                len(result),
-            )
-            return [], None
+                failed_map = {
+                    SOURCE_NAME_FACEBOOK: not self._facebook_ok,
+                    SOURCE_NAME_BAHAMUT: not self._bahamut_ok,
+                    SOURCE_NAME_WIKIRU: not self._wikiru_ok,
+                    SOURCE_NAME_REDDIT: not self._reddit_ok,
+                }
+                if failed_map.get(source_name):
+                    logger.warning(
+                        "%s checkpoint NOT advanced — source_unavailable: %s",
+                        source_name,
+                        ", ".join(self._source_unavailable),
+                    )
 
-        if not isinstance(posts, list):
-            logger.warning(
-                "Twitter/Nitter collector returned non-list posts=%s — "
-                "treating as empty",
-                type(posts).__name__,
-            )
-            return [], None
-
-        # Per P1 audit B1: explicit error_label from the collector
-        # means every configured Nitter account was unreachable.
-        # Do NOT mark twitter_ok in that case — otherwise the
-        # ``_update_checkpoints`` health policy would silently
-        # swallow a real Nitter outage. The exception path above
-        # (collector raised) also keeps _twitter_ok = False, but
-        # the 3-tuple / 4-tuple return is the supported / documented
-        # seam for "all instances down" in production.
-        if error_label:
-            logger.warning(
-                "Twitter/Nitter collector reports source unavailable: %s — "
-                "leaving _twitter_ok=False",
-                error_label,
-            )
-            return posts, update
-
-        self._twitter_ok = True
-        return posts, update
+    # ── Collector wrappers with error isolation ───────────────────────────────
 
     def _collect_facebook(self, checkpoint: dict | None) -> tuple[list[dict], dict | None]:
-        """Fetch Facebook via FetchRSS. Returns (posts, checkpoint_update).
-
-        Facebook HTTP/parse failure is tracked via _facebook_ok flag only.
-        _update_checkpoints() reads _facebook_ok to append facebook_source_unavailable
-        and skip checkpoint updates. This keeps the source_unavailable observability
-        signal non-fatal — pipeline status stays 'done' regardless of Facebook failure.
-        Bahamut still runs and is the universal fallback.
-
-        Per-source enable flag (t_7c3c24b1 B1): when
-        ``config.ENABLE_FACEBOOK`` is False the wrapper short-circuits
-        to a healthy empty result, sets ``_facebook_ok = True`` (the
-        source is intentionally disabled, not failing), and returns
-        ``([], None)``. The collector is NOT called; no exception is
-        raised; no ``facebook_source_unavailable`` tag is appended.
-        """
         self._facebook_ok = False
         if not config.ENABLE_FACEBOOK:
-            # t_7c3c24b1 B1: source intentionally disabled by env
-            # flag. Treat as a healthy empty result so the rest of
-            # the cycle continues with the other 4 sources; do NOT
-            # call the collector, do NOT raise, do NOT append
-            # ``facebook_source_unavailable``.
             logger.info("Facebook disabled by env (ENABLE_FACEBOOK=false)")
             self._facebook_ok = True
             return [], None
         try:
             result = self.facebook_collector.fetch_recent_posts(checkpoint=checkpoint)
-            # Log malformed returns but do not treat them as failures.
-            # Only actual HTTP/parse errors (error_label set) mark Facebook unavailable.
             if not isinstance(result, tuple) or len(result) != 3:
-                logger.warning(
-                    "Facebook collector returned %s (type=%s) — treating as empty",
-                    result, type(result).__name__,
-                )
-                # Treat malformed return as healthy empty (allow pipeline to continue).
-                # The collector returned something unexpected, not a confirmed failure.
+                logger.warning("Facebook collector returned unexpected shape; treating as empty")
                 self._facebook_ok = True
                 return [], None
             posts, update, error_label = result
             if not isinstance(posts, list):
-                logger.warning("Facebook collector returned %s — treating as empty", type(posts).__name__)
                 self._facebook_ok = True
                 return [], None
-            # HTTP/parse error: _facebook_ok stays False → checkpoint NOT updated
-            # (fail-closed). _update_checkpoints() appends facebook_source_unavailable.
-            # Pipeline status stays 'done' (not 'failed') per B3 spec.
             if error_label:
-                return posts, update  # posts may be [] from collector error path
+                return posts, update
             self._facebook_ok = True
             return posts, update
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("Facebook collector failed: %s — treating as empty", exc)
             return [], None
 
     def _collect_bahamut(self, checkpoint: dict | None) -> tuple[list[dict], dict | None]:
-        """Fetch Bahamut posts. Returns (posts, checkpoint_update).
-
-        Per-source enable flag (t_7c3c24b1 B1): when
-        ``config.ENABLE_BAHAMUT`` is False the wrapper short-circuits
-        to a healthy empty result, sets ``_bahamut_ok = True`` (the
-        source is intentionally disabled, not failing), and returns
-        ``([], None)``. The collector is NOT called; no exception is
-        raised; no ``bahamut_source_unavailable`` tag is appended.
-
-        Round-3: ``checkpoints.load_bahamut`` sets a corruption marker
-        on the checkpoint dict when the persisted ``cursor_json`` is
-        truncated, invalid JSON, or decoded to a non-dict top-level.
-        We must NOT forward a corrupted checkpoint to the collector
-        (that path used to silently reinterpret the broken row as a
-        legacy alias and overwrite the original bytes on the next
-        save). Instead we flip ``_bahamut_ok`` to False, surface a
-        diagnostic, leave the stored bytes untouched, and return
-        ``([], None)`` so the checkpoint is not advanced.
-        """
         self._bahamut_ok = False
         self._bahamut_error = None
         if not config.ENABLE_BAHAMUT:
-            # t_7c3c24b1 B1: source intentionally disabled by env
-            # flag. Treat as a healthy empty result; do NOT call
-            # the collector, do NOT raise, do NOT append
-            # ``bahamut_source_unavailable``.
             logger.info("Bahamut disabled by env (ENABLE_BAHAMUT=false)")
             self._bahamut_ok = True
             return [], None
         if isinstance(checkpoint, dict) and checkpoint.get("_bahamut_cursor_corrupted"):
-            self._bahamut_error = (
-                f"cursor_corrupted:{checkpoint.get('_bahamut_cursor_reason')}"
-            )
-            logger.warning(
-                "Bahamut cursor_json is corrupted (%s) — fail-closed; "
-                "prior checkpoint bytes preserved untouched",
-                self._bahamut_error,
-            )
+            self._bahamut_error = f"cursor_corrupted:{checkpoint.get('_bahamut_cursor_reason')}"
+            logger.warning("Bahamut cursor_json corrupted (%s) — fail-closed", self._bahamut_error)
             return [], None
         try:
             posts, update = self.bahamut_collector.fetch_recent_posts(checkpoint=checkpoint)
             if not isinstance(posts, list):
-                self._bahamut_error = (
-                    "invalid_return_type:" + type(posts).__name__
-                )
-                logger.warning(
-                    "Bahamut collector returned %s — fail-closed; prior checkpoint preserved",
-                    type(posts).__name__,
-                )
+                self._bahamut_error = "invalid_return_type:" + type(posts).__name__
                 return [], None
             self._bahamut_ok = True
             return posts, update
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             self._bahamut_error = f"{type(exc).__name__}:{exc}"
-            logger.warning(
-                "Bahamut collector failed: %s — fail-closed; prior checkpoint preserved",
-                self._bahamut_error,
-            )
+            logger.warning("Bahamut collector failed: %s — fail-closed", self._bahamut_error)
             return [], None
 
-    # ── t_80117418: Wikiru / Fandom 兩條「補充來源」的 collector wrapper ───────
-    # 與 Bahamut wrapper 同形：reset 開頭 ok 旗標、try/except 包住
-    # collector 呼叫，失敗時回 ([], None) 讓 caller 走原 fail-closed
-    # 路徑。兩條來源都非 upstream，亦非跨 server fallback，故失效
-    # 不升級 server_health_fail — 只單獨記
-    # ``wikiru_source_unavailable`` / ``fandom_source_unavailable``。
-
     def _collect_wikiru(self, checkpoint: dict | None) -> tuple[list[dict], dict | None]:
-        """Fetch Wikiru JP redemption-code page.
-
-        ``_wikiru_ok`` 設 True only on a successful (no-exception)
-        ``fetch_recent_posts`` call returning a list. The
-        ``_update_checkpoints`` helper uses this flag to decide
-        whether to record ``wikiru_source_unavailable``.
-
-        Per-source enable flag (t_7c3c24b1 B1): when
-        ``config.ENABLE_WIKIRU`` is False the wrapper short-circuits
-        to a healthy empty result, sets ``_wikiru_ok = True`` (the
-        source is intentionally disabled, not failing), and returns
-        ``([], None)``. The collector is NOT called; no exception is
-        raised; no ``wikiru_source_unavailable`` tag is appended.
-        """
         self._wikiru_ok = False
         if not config.ENABLE_WIKIRU:
-            # t_7c3c24b1 B1: source intentionally disabled by env
-            # flag. Treat as a healthy empty result; do NOT call
-            # the collector, do NOT raise, do NOT append
-            # ``wikiru_source_unavailable``.
             logger.info("Wikiru JP disabled by env (ENABLE_WIKIRU=false)")
             self._wikiru_ok = True
             return [], None
         try:
             posts, update = self.wikiru_collector.fetch_recent_posts(checkpoint=checkpoint)
             if not isinstance(posts, list):
-                logger.warning(
-                    "Wikiru JP collector returned %s — treating as empty",
-                    type(posts).__name__,
-                )
                 return [], None
             self._wikiru_ok = True
             return posts, update
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("Wikiru JP collector failed: %s — treating as empty", exc)
             return [], None
 
-    def _collect_fandom(self, checkpoint: dict | None) -> tuple[list[dict], dict | None]:
-        """Fetch Fandom GL Promotional Code page.
-
-        Same shape as ``_collect_wikiru``. ``_fandom_ok`` 設 True
-        only on a successful collector call returning a list.
-
-        Per-source enable flag (t_7c3c24b1 B1): when
-        ``config.ENABLE_FANDOM`` is False the wrapper short-circuits
-        to a healthy empty result, sets ``_fandom_ok = True`` (the
-        source is intentionally disabled, not failing), and returns
-        ``([], None)``. The collector is NOT called; no exception is
-        raised; no ``fandom_source_unavailable`` tag is appended.
-        """
-        self._fandom_ok = False
-        if not config.ENABLE_FANDOM:
-            # t_7c3c24b1 B1: source intentionally disabled by env
-            # flag. Treat as a healthy empty result; do NOT call
-            # the collector, do NOT raise, do NOT append
-            # ``fandom_source_unavailable``.
-            logger.info("Fandom GL disabled by env (ENABLE_FANDOM=false)")
-            self._fandom_ok = True
+    def _collect_reddit(self, checkpoint: dict | None) -> tuple[list[dict], dict | None]:
+        self._reddit_ok = False
+        if not config.ENABLE_REDDIT:
+            logger.info("Reddit GL disabled by env (ENABLE_REDDIT=false)")
+            self._reddit_ok = True
             return [], None
         try:
-            posts, update = self.fandom_collector.fetch_recent_posts(checkpoint=checkpoint)
+            result = self.reddit_collector.fetch_recent_posts(checkpoint=checkpoint)
+            if isinstance(result, tuple) and len(result) == 3:
+                posts, update, error_label = result
+            else:
+                posts, update = result
+                error_label = None
             if not isinstance(posts, list):
-                logger.warning(
-                    "Fandom GL collector returned %s — treating as empty",
-                    type(posts).__name__,
-                )
                 return [], None
-            self._fandom_ok = True
+            if error_label:
+                logger.warning("Reddit GL collector unavailable (%s)", error_label)
+                return posts, None
+            self._reddit_ok = True
             return posts, update
-        except Exception as exc:
-            logger.warning("Fandom GL collector failed: %s — treating as empty", exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Reddit GL collector failed: %s — treating as empty", exc)
             return [], None
 
-    # t_e99d6284: Pocket Tactics GL 6th source wrapper. Same shape as
-    # ``_collect_wikiru`` / ``_collect_fandom`` — per-source enable flag
-    # short-circuit, fail-closed on collector exceptions, healthy-empty
-    # on structural drift (the collector raises ``ValueError`` when the
-    # parser window is drifted; we keep ``_pockettactics_ok = False`` so
-    # the source is marked unavailable but the cycle continues).
-    def _collect_pockettactics(self, checkpoint: dict | None) -> tuple[list[dict], dict | None]:
-        """Fetch Pocket Tactics GL ``Reverse: 1999 codes`` page.
-
-        Per-source enable flag (t_7c3c24b1 B1, extended by t_e99d6284):
-        when ``config.ENABLE_POCKETTACTICS`` is False the wrapper
-        short-circuits to a healthy empty result, sets
-        ``_pockettactics_ok = True`` (the source is intentionally
-        disabled, not failing), and returns ``([], None)``. The collector
-        is NOT called; no exception is raised; no
-        ``pockettactics_source_unavailable`` tag is appended.
-        """
-        self._pockettactics_ok = False
-        if not config.ENABLE_POCKETTACTICS:
-            logger.info(
-                "Pocket Tactics GL disabled by env (ENABLE_POCKETTACTICS=false)"
-            )
-            self._pockettactics_ok = True
-            return [], None
-        try:
-            posts, update = self.pockettactics_collector.fetch_recent_posts(
-                checkpoint=checkpoint
-            )
-            if not isinstance(posts, list):
-                logger.warning(
-                    "Pocket Tactics GL collector returned %s — treating as empty",
-                    type(posts).__name__,
-                )
-                return [], None
-            self._pockettactics_ok = True
-            return posts, update
-        except ValueError as exc:
-            # Structural drift from the collector — parser window
-            # missing anchor / truncated </ul>. Treat as source
-            # unavailable (fail-closed) and let the cycle continue
-            # with the other sources.
-            logger.warning(
-                "Pocket Tactics GL structural drift: %s — "
-                "marking source unavailable, continuing cycle",
-                exc,
-            )
-            return [], None
-        except Exception as exc:
-            logger.warning(
-                "Pocket Tactics GL collector failed: %s — treating as empty",
-                exc,
-            )
-            return [], None
+    # ── Startup health check ──────────────────────────────────────────────────
 
     def run_startup_health_check(self) -> dict:
-        """
-        t_f8b16b11 F3 — cold-start health check.
-
-        Validates that the bot's external dependencies are wired and ready
-        before the first cycle runs. Each check is independent: a single
-        failure does not mask the others, and the method never raises into
-        the caller. The result is logged at INFO when everything is OK
-        and at WARNING when any check failed, so an operator watching the
-        cold-start log can spot misconfiguration without running a
-        dedicated diagnostic script.
-
-        Checks performed:
-          1. ``storage_db``         — can we open the SQLite DB and run a
-             trivial SELECT? (catches path/permission issues that would
-             otherwise fail late inside ``run_cycle``.)
-          2. ``llm_primary``        — is ``LLM_PRIMARY_BASE_URL`` AND
-             ``LLM_PRIMARY_MODEL`` set? A missing primary puts the LLM
-             filter in stub mode and the cycle will fail-closed at
-             Step 5 (per F2).
-          3. ``llm_fallback``       — if ANY of the three fallback env
-             vars (``LLM_FALLBACK_BASE_URL``, ``LLM_FALLBACK_API_KEY``,
-             ``LLM_FALLBACK_MODEL``) is set, ALL of them must be set.
-             Partial config is a common footgun that produces a quiet
-             primary-only path.
-          4. ``bluesky_publisher``  — when ``PUBLISH_DRY_RUN=false``,
-             ``BLUESKY_HANDLE`` AND ``BLUESKY_APP_PASSWORD`` must both
-             be present. In dry-run mode (the default) the credential
-             check is reported as OK and the actual values are never
-             inspected. We never log the password itself, only its
-             presence.
-          5. ``publisher_formatter`` — delegates to
-             ``publisher.formatter.health_check_formatter`` for the
-             default ``TW`` server. The check prefers real unpublished
-             DB codes and falls back to the in-repo fixtures (no
-             network either way), so it is safe at cold start.
-
-        Returns:
-            ``{"ok": bool, "checks": [{"name", "ok", "detail"}, ...]}``
-            where ``ok`` is the conjunction of every individual check.
-        """
         checks: list[dict] = []
 
-        # 1. Storage DB ──────────────────────────────────────────────────
+        # 1. Storage DB
         try:
             conn = db.get_connection()
             conn.execute("SELECT 1").fetchone()
             conn.close()
-            checks.append({
-                "name": "storage_db",
-                "ok": True,
-                "detail": f"reachable at {config.DB_PATH}",
-            })
-        except Exception as exc:  # noqa: BLE001 — operator diagnostic
-            checks.append({
-                "name": "storage_db",
-                "ok": False,
-                "detail": f"{exc.__class__.__name__}: {exc}",
-            })
+            checks.append({"name": "storage_db", "ok": True, "detail": f"reachable at {config.DB_PATH}"})
+        except Exception as exc:  # noqa: BLE001
+            checks.append({"name": "storage_db", "ok": False, "detail": f"{exc.__class__.__name__}: {exc}"})
 
-        # 2. LLM primary ─────────────────────────────────────────────────
+        # 2. LLM primary
         if config.LLM_PRIMARY_BASE_URL and config.LLM_PRIMARY_MODEL:
             checks.append({
                 "name": "llm_primary",
                 "ok": True,
-                "detail": (
-                    f"configured: {config.LLM_PRIMARY_BASE_URL} "
-                    f"model={config.LLM_PRIMARY_MODEL}"
-                ),
+                "detail": f"configured: {config.LLM_PRIMARY_BASE_URL} model={config.LLM_PRIMARY_MODEL}",
             })
         else:
             checks.append({
                 "name": "llm_primary",
                 "ok": False,
-                "detail": (
-                    "LLM_PRIMARY_BASE_URL or LLM_PRIMARY_MODEL not set; "
-                    "LLM fine filter will run as a stub (Step 5 will "
-                    "fail-closed per F2)"
-                ),
+                "detail": "LLM_PRIMARY_BASE_URL or LLM_PRIMARY_MODEL not set",
             })
 
-        # 3. LLM fallback (partial-config guard) ─────────────────────────
+        # 3. LLM fallback (partial-config guard)
         fallback_set = [
             bool(config.LLM_FALLBACK_BASE_URL),
             bool(config.LLM_FALLBACK_API_KEY),
@@ -2294,26 +841,18 @@ class CodeBot:
         ]
         fallback_count = sum(fallback_set)
         if fallback_count == 0:
-            checks.append({
-                "name": "llm_fallback",
-                "ok": True,
-                "detail": "not configured (single-LLM mode is fine)",
-            })
+            checks.append({"name": "llm_fallback", "ok": True, "detail": "not configured (single-LLM mode)"})
         elif fallback_count == 3:
             checks.append({
                 "name": "llm_fallback",
                 "ok": True,
-                "detail": (
-                    f"configured: {config.LLM_FALLBACK_BASE_URL} "
-                    f"model={config.LLM_FALLBACK_MODEL}"
-                ),
+                "detail": f"configured: {config.LLM_FALLBACK_BASE_URL} model={config.LLM_FALLBACK_MODEL}",
             })
         else:
             missing = [
                 name
                 for name, is_set in zip(
-                    ["LLM_FALLBACK_BASE_URL", "LLM_FALLBACK_API_KEY",
-                     "LLM_FALLBACK_MODEL"],
+                    ["LLM_FALLBACK_BASE_URL", "LLM_FALLBACK_API_KEY", "LLM_FALLBACK_MODEL"],
                     fallback_set,
                 )
                 if not is_set
@@ -2324,41 +863,30 @@ class CodeBot:
                 "detail": f"partial config; missing: {', '.join(missing)}",
             })
 
-        # 4. Bluesky publisher credentials (only enforced in live mode) ──
+        # 4. Bluesky publisher credentials
         if config.PUBLISH_DRY_RUN:
-            checks.append({
-                "name": "bluesky_publisher",
-                "ok": True,
-                "detail": (
-                    "dry-run mode (PUBLISH_DRY_RUN=true); "
-                    "credentials not required"
-                ),
-            })
+            checks.append({"name": "bluesky_publisher", "ok": True, "detail": "dry-run mode"})
         elif config.BLUESKY_HANDLE and config.BLUESKY_APP_PASSWORD:
-            # We never log the password value, only its presence.
             checks.append({
                 "name": "bluesky_publisher",
                 "ok": True,
-                "detail": (
-                    f"handle={config.BLUESKY_HANDLE} app_password=<set>"
-                ),
+                "detail": f"handle={config.BLUESKY_HANDLE} app_password=<set>",
             })
         else:
-            missing_creds = []
-            if not config.BLUESKY_HANDLE:
-                missing_creds.append("BLUESKY_HANDLE")
-            if not config.BLUESKY_APP_PASSWORD:
-                missing_creds.append("BLUESKY_APP_PASSWORD")
+            missing_creds = [
+                n for n, v in (
+                    ("BLUESKY_HANDLE", config.BLUESKY_HANDLE),
+                    ("BLUESKY_APP_PASSWORD", config.BLUESKY_APP_PASSWORD),
+                )
+                if not v
+            ]
             checks.append({
                 "name": "bluesky_publisher",
                 "ok": False,
-                "detail": (
-                    f"PUBLISH_DRY_RUN=false but missing: "
-                    f"{', '.join(missing_creds)}"
-                ),
+                "detail": f"PUBLISH_DRY_RUN=false but missing: {', '.join(missing_creds)}",
             })
 
-        # 5. Publisher formatter health (delegated, in-process) ──────────
+        # 5. Publisher formatter health
         try:
             from publisher.formatter import health_check_formatter
             fmt_result = health_check_formatter(server="TW")
@@ -2366,306 +894,96 @@ class CodeBot:
             checks.append({
                 "name": "publisher_formatter",
                 "ok": fmt_ok,
-                "detail": (
-                    f"server=TW checks={len(fmt_result.get('checks', []))} "
-                    f"overall={'OK' if fmt_ok else 'FAIL'}"
-                ),
+                "detail": f"server=TW checks={len(fmt_result.get('checks', []))} overall={'OK' if fmt_ok else 'FAIL'}",
             })
-        except Exception as exc:  # noqa: BLE001 — operator diagnostic
+        except Exception as exc:  # noqa: BLE001
             checks.append({
                 "name": "publisher_formatter",
                 "ok": False,
-                "detail": (
-                    f"health_check_formatter crashed: "
-                    f"{exc.__class__.__name__}: {exc}"
-                ),
+                "detail": f"health_check_formatter crashed: {exc.__class__.__name__}: {exc}",
             })
 
         overall_ok = all(c["ok"] for c in checks)
         passed = sum(1 for c in checks if c["ok"])
         if overall_ok:
-            logger.info(
-                "Cold-start health check OK (%d/%d checks passed)",
-                passed, len(checks),
-            )
+            logger.info("Startup health check OK (%d/%d checks passed)", passed, len(checks))
         else:
             failed = [c for c in checks if not c["ok"]]
             logger.warning(
-                "Cold-start health check DEGRADED — %d/%d checks failed: %s",
+                "Startup health check DEGRADED — %d/%d checks failed: %s",
                 len(failed), len(checks),
                 "; ".join(f"{c['name']}: {c['detail']}" for c in failed),
             )
-
         return {"ok": overall_ok, "checks": checks}
 
-    def _post_cold_start_health_check_if_first_success(self) -> bool:
-        """
-        t_bcb75587 — publish a one-shot cold-start health check post.
 
-        The cold-start health check post uses ONE of two paths,
-        depending on whether ``extracted_codes`` has a usable
-        sample at the time of the call:
+_COLD_START_REASON_BY_PLATFORM: dict[str, str] = {
+    "bahamut": "bahamut_cold_start_baseline",
+    "wikiru_jp": "wikiru_cold_start_baseline",
+    "reddit_gl": "reddit_cold_start_baseline",
+    "facebook": "facebook_cold_start_baseline",
+}
 
-          * **Sample path** — at least one ``extracted_codes`` row
-            passes ``_is_likely_redeem_code``. The post is the
-            normal ``[Health Check OK]`` prefix over a real
-            formatted code. Routed through
-            ``self.publisher.publish_health_check(code_id, post_text)``
-            (which writes a ``publish_attempts`` row keyed by
-            ``code_id`` and returns ``(success, provider_post_id)``).
 
-          * **Status path** — ``extracted_codes`` has no row that
-            passes ``_is_likely_redeem_code`` (table is empty, every
-            row is expired, or every row is multi-token prose the
-            LLM wrote). The post is a pure system-status stamp
-            (no redeem code). Routed through
-            ``self.publisher.publish_health_check_status(post_text)``,
-            which deliberately does NOT write to ``publish_attempts``
-            (because ``publish_attempts.code_id`` is ``NOT NULL`` and
-            references ``extracted_codes(id)``, and writing a
-            sentinel would violate the "no HEALTH* synthetic code"
-            contract). Returns ``(success, provider_post_id)``
-            with the same shape as the sample path so the
-            flag-flip rules below are identical.
+def _baseline_reason_for_platform(
+    platform: str,
+    cold_start_flags: dict[str, bool],
+) -> str | None:
+    """Return the cold-start baseline reason when ``platform`` has no checkpoint."""
+    norm = (platform or "").lower()
+    if cold_start_flags.get(norm) and norm in _COLD_START_REASON_BY_PLATFORM:
+        return _COLD_START_REASON_BY_PLATFORM[norm]
+    return None
 
-        Contract (locks down the t_bcb75587 acceptance criteria
-        and the B1 audit findings):
 
-          1. Called by ``main()`` **only** after the first
-             ``run_cycle()`` returns ``True``. If the first cycle
-             fails (returns ``False`` or raises), ``main()`` does
-             NOT call this method — the cycle's own failure signal
-             is the truth, and a "fake OK" stamp would be worse
-             than no stamp at all. This is the central bug
-             Kaltsit originally flagged under t_205d2a14 B1.
+def _build_cold_start_suppression(
+    posts: list[dict],
+    cold_start_flags: dict[str, bool],
+) -> dict[str, str]:
+    """Map post_ids from cold-start baseline posts to their suppression reason.
 
-          2. The sample path is fed by
-             :func:`_find_real_cold_start_health_entry`, which
-             reads ``extracted_codes`` directly via
-             :func:`db.get_cold_start_health_sample` — NOT the
-             publish queue, but scoped to rows the publish queue
-             has already released. The sample is restricted to
-             rows where ``published != 0`` OR ``publish_state != 'new'``,
-             so ``baseline_suppressed`` rows (which have left the
-             publish queue via the suppression gate) and
-             already-published rows are eligible sample material,
-             while publishable rows (``published=0`` AND
-             ``publish_state='new'``) are **never** returned as a
-             sample — a fresh-DB first cycle is exactly the case
-             where the publish queue is empty BECAUSE the cold-start
-             suppression gate did its job, so allowing only the
-             released rows keeps the health check non-empty
-             without re-broadcasting anything still in the queue.
-             The sample excludes expired rows so the formatted
-             body looks live. There is no publishable fallback:
-             if no eligible row exists, the helper returns
-             ``None`` and the status path (item 3) takes over.
-
-          3. The status path is used when the sample helper
-             returns no row. The post body is
-             :func:`_format_cold_start_health_status_post`, which
-             starts with ``[Health Check OK]`` and contains no
-             all-caps ``HEALTH*`` / ``SYNTHETIC`` token, no
-             redeem code. The status path does NOT insert a
-             fake ``extracted_codes`` row either — that would
-             be a synthetic placeholder and would violate the
-             "no HEALTH* synthetic code" contract that
-             ``SYNTHETIC_MARKERS`` regression test pins down.
-
-          4. Success signal is ``publisher returns success=True``
-             AND (in live mode) ``provider_post_id`` non-empty.
-             This is the same per-mode validation the B1 audit
-             locked down — the live publisher also writes
-             ``publish_attempts`` rows for failures
-             (``status='atproto_error'`` / ``'rate_limited'`` /
-             ``'network_error'``), all with an empty
-             ``provider_post_id``. We re-validate the same way
-             on both paths so a transient Bluesky hiccup is
-             never confused with a successful cold start.
-
-          5. ``health_check_posted_v1`` is set to ``"1"``
-             **only** after the publisher path returned a
-             genuine success. The setting is re-read at the top
-             of this method (not just the ``__init__``-time
-             cache) so a previous run that finished the post is
-             respected on a fresh process start. A second call
-             in the same process also short-circuits.
-
-          6. The publisher is best-effort. If it raises, we log
-             a warning and return ``False`` without setting the
-             persisted flag.
-
-        Returns:
-            ``True`` if the cold-start health check post was
-            sent (or recorded in dry-run) and
-            ``health_check_posted_v1`` is now ``"1"``.
-            ``False`` for every failure / skip branch (already
-            published, publisher raised, publisher returned
-            ``success=False``, or — in live mode — empty
-            ``provider_post_id``).
-        """
-        # Re-read the persisted flag in case another process flipped
-        # it (e.g. crash recovery, parallel container, manual operator
-        # intervention). The __init__-time cache can be stale.
-        if db.get_setting("health_check_posted_v1", "0") == "1":
-            self._health_check_already_published = True
-            logger.info(
-                "Cold-start health check: health_check_posted_v1=1 "
-                "(already published in a previous run); skipping"
-            )
-            return False
-
-        # Decide which path to use. The sample helper reads
-        # ``extracted_codes`` directly (NOT the publish queue),
-        # but scopes the WHERE clause to rows the publish queue
-        # has already released (``published != 0`` OR
-        # ``publish_state != 'new'``), so ``baseline_suppressed``
-        # rows are still picked on a fresh DB while publishable
-        # rows stay in the publish queue for the normal Step 7
-        # path. When no eligible row exists, the helper returns
-        # ``None`` and the status path below takes over — there
-        # is no publishable fallback.
-        real_entry = _find_real_cold_start_health_entry()
-        code_id: int  # always bound; assigned in the else branch below
-        if real_entry is None:
-            # No real redeem-code-shaped row available. Fall back
-            # to the system-status post. We do NOT skip: the
-            # cold-start health check exists precisely to prove
-            # the formatter + publisher wiring is alive even on a
-            # first-cycle fresh-DB run, which is exactly when
-            # this fallback fires. The status post carries no
-            # code and no HEALTH* synthetic marker.
-            logger.info(
-                "Cold-start health check: no extracted_codes row "
-                "passed _is_likely_redeem_code (table empty or all "
-                "rows are multi-token prose / expired); using the "
-                "system-status post path (no sample, no code drop)"
-            )
-            post_text = _format_cold_start_health_status_post()
-            path_label = "status"
-            code_id_for_log: int | None = None
-        else:
-            code_id = int(real_entry["id"])
-            post_text = _format_cold_start_health_post(real_entry)
-            path_label = "sample"
-            code_id_for_log = code_id
-
-        # Route through the chosen publisher path. Both methods
-        # are best-effort and share the same (success,
-        # provider_post_id) return shape so the validation below
-        # works for both. We use positional args (not kwargs) to
-        # keep the call site stable for the existing test
-        # ``fake_publish_health_check(code_id_arg, post_text)``
-        # positional mock.
-        try:
-            if path_label == "status":
-                success, provider_post_id = (
-                    self.publisher.publish_health_check_status(post_text)
-                )
-            else:
-                success, provider_post_id = (
-                    self.publisher.publish_health_check(code_id, post_text)
-                )
-        except Exception as exc:  # noqa: BLE001 — observability must never break startup
-            logger.warning(
-                "Cold-start health check (%s path): publisher raised "
-                "%s: %s; NOT setting health_check_posted_v1",
-                path_label, type(exc).__name__, exc,
-            )
-            return False
-
-        if not success:
-            logger.warning(
-                "Cold-start health check (%s path): publisher returned "
-                "failure (provider_post_id=%r); NOT setting "
-                "health_check_posted_v1",
-                path_label, provider_post_id,
-            )
-            return False
-
-        # Guard check — provider_post_id must be present for live mode
-        # (dry-run returns provider_post_id=None with success=True).
-        if not config.PUBLISH_DRY_RUN and not provider_post_id:
-            logger.warning(
-                "Cold-start health check (%s path): live publisher "
-                "returned success=True but provider_post_id is empty; "
-                "NOT setting health_check_posted_v1",
-                path_label,
-            )
-            return False
-
-        # Persist the success flag. UPSERT semantics in db.set_setting
-        # make this safe across process restarts.
-        db.set_setting("health_check_posted_v1", "1")
-        self._health_check_already_published = True
-        logger.info(
-            "[Health Check OK] posted | path=%s | mode=%s | "
-            "code_id=%s | provider_post_id=%r | text_len=%d "
-            "graphemes=%d",
-            path_label,
-            "dry_run" if config.PUBLISH_DRY_RUN else "live",
-            str(code_id_for_log) if code_id_for_log is not None else "<none>",
-            provider_post_id,
-            len(post_text),
-            _count_graphemes(post_text),
+    Three-state contract on ``raw_posts.baseline_suppressed_reason``:
+      * Non-empty string: explicitly classified as cold-start baseline at
+        ingest (preserved across LLM retries even after checkpoint advances).
+      * Empty string ``""``: explicitly classified as non-baseline at ingest.
+      * ``None`` (legacy pre-migration / unclassified row): fall back to
+        ``cold_start_flags`` so upgrading an older DB with pending pre-checkpoint
+        posts retains legacy cold-start baseline suppression safety.
+    """
+    suppression: dict[str, str] = {}
+    for post in posts:
+        pid = post.get("id")
+        if not pid:
+            continue
+        marker = post.get("baseline_suppressed_reason")
+        if marker is not None:
+            if marker:
+                suppression[pid] = str(marker)
+            continue
+        reason = _baseline_reason_for_platform(
+            post.get("platform", ""),
+            cold_start_flags,
         )
-        return True
+        if reason:
+            suppression[pid] = reason
+    return suppression
 
 
 def main():
-    # t_0e2812e2: bounded, non-secret startup build-identity record. Emitted
-    # exactly once per process; subsequent ``run_cycle()`` calls do not
-    # repeat the line. The single source of truth is
-    # ``startup_identity.emit_startup_identity_once`` — it owns the field
-    # allowlist, sanitization, and boundedness. We do NOT enumerate
-    # environment variables, never log credentials, and never crash if
-    # overrides are missing; the generated release manifest is used next,
-    # then ``unknown`` if neither source is valid.
     emit_startup_identity_once(logger=logger)
-
     bot = CodeBot()
-
-    # Probe both configured LLM endpoints once per process. The fine filter
-    # records each client/model's response-format mode so source batches do not
-    # rediscover the same capability through repeated 400/404 requests.
     bot.llm_filter.probe_response_format_capabilities()
-
-    # t_f8b16b11 F3: surface cold-start dependency state before the first
-    # run_cycle(). The check is non-fatal — a degraded environment still
-    # runs the cycle so the cycle's own fail-closed path (F2) can write
-    # pipeline_runs.status='failed' with the real cause. We just want
-    # operator visibility at the top of the log.
     bot.run_startup_health_check()
 
-    # Run once immediately on start
-    cycle_ok = bot.run_cycle()
+    if not bot.run_cycle():
+        logger.warning("First run_cycle() returned False; check pipeline_runs for details.")
 
-    # t_205d2a14 B1: the [Health Check OK] stamp moves to AFTER the
-    # first cycle returns True. If the cycle returned False (or
-    # raised), we do NOT call the health check post — the cycle's
-    # own pipeline_runs row carries the ground truth. This is the
-    # bug Kaltsit flagged: the previous wiring logged "Cold-start
-    # health check OK" on its own and never actually pushed the
-    # post through the publisher.
-    if cycle_ok:
-        bot._post_cold_start_health_check_if_first_success()
-    else:
-        logger.warning(
-            "First run_cycle() returned False; skipping cold-start "
-            "health check post (the cycle's pipeline_runs row is "
-            "the ground truth this round, not a fake OK stamp)"
-        )
-
-    # Schedule recurring cycles
     schedule.every(config.CYCLE_INTERVAL_HOURS).hours.do(bot.run_cycle)
-
-    logger.info(
-        "Scheduler started: running every %d hours", config.CYCLE_INTERVAL_HOURS,
-    )
+    logger.info("Scheduler started: running every %d hours", config.CYCLE_INTERVAL_HOURS)
 
     while True:
         schedule.run_pending()
-        time.sleep(60)  # check every minute
+        time.sleep(60)
 
 
 if __name__ == "__main__":

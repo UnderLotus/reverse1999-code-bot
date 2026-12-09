@@ -1,34 +1,26 @@
-# R1999 Code Bot — Synology DSM Docker deployment guide
+# Synology DSM Docker Deployment
 
-This guide describes a generic DSM Container Manager deployment. Replace every placeholder path and secret value with your own local settings. Do not commit the filled-in `.env` file.
-
-## Overview
+Deploy `r1999-code-bot` via DSM Container Manager Project (`compose.yaml`).
 
 ```text
-DSM Container Manager Project
-  └─ r1999-code-bot container
-       ├─ built-in scheduler (`CYCLE_INTERVAL_HOURS`, default 6 hours)
-       ├─ Nitter RSS: GL / JP active source
-       ├─ Facebook FetchRSS: TW active source
-       ├─ Bahamut fixed main-floor article: TW / JP / GL unified fallback
-       ├─ SQLite database mounted at /app/data
-       └─ no public inbound port required
+r1999-code-bot container (no inbound port required)
+  ├─ Built-in scheduler (CYCLE_INTERVAL_HOURS, default 6h)
+  ├─ Sources: Facebook FetchRSS (TW), Wikiru JP (JP),
+  │           Reddit r/Reverse1999Codes via Arctic Shift (GL), Bahamut (TW/JP/GL)
+  └─ Persistent SQLite volume mounted at /app/data
 ```
 
-Use Container Manager Project / docker compose rather than the manual Container UI. Compose keeps environment and volume settings reviewable and repeatable.
+## 1. Directory layout
 
-## 1. Prepare directories
+Create a project folder on a DSM shared folder:
 
-Create a project directory and a data directory in a DSM shared folder. Example placeholders:
-
-```bash
+```text
 <project-root>/
-<project-root>/data/
-<project-root>/repo/
+├── data/          # persistent SQLite database
+├── repo/          # git clone (release branch)
+├── .env           # untracked deployment secrets
+└── compose.yaml
 ```
-
-- `repo/`: cloned project source, used to build the Docker image.
-- `data/`: persistent SQLite data mounted into the container.
 
 ## 2. Clone and build
 
@@ -39,48 +31,28 @@ cd repo
 docker build -t r1999-code-bot .
 ```
 
-The clean `release` branch includes `VERSION` and generated
-`release_identity.json`. A plain NAS rebuild therefore emits the release
-version, source revision, and deterministic source timestamp without `.git`
-or manually repeated build arguments. Explicit `R1999_*` values remain
-available only as optional overrides.
+The `release` branch includes `VERSION` and `release_identity.json`, so plain `docker build` populates startup build metadata without `.git` or build args.
 
-If the DSM account cannot access the Docker socket, use the DSM-supported privilege flow for Docker commands or adjust the account's Container Manager permissions.
-
-## 3. Create the environment file
-
-Create an untracked deployment env file outside the repository, for example:
-
-```bash
-<project-root>/.env
-```
-
-Start from the public placeholder file:
+## 3. Configure `.env`
 
 ```bash
 cp <project-root>/repo/.env.example <project-root>/.env
 ```
 
-Build identity overrides are intentionally absent from `.env.example`.
-Do not add the three `R1999_*` metadata names to the runtime env file unless
-an override of the release manifest is intentional.
+Fill in the required values:
 
-The primary LLM endpoint is required for extraction; the fallback endpoint is optional and remains operator-configured. On every process start, each configured endpoint/model is probed independently with a bounded JSON request. The selected `json_schema`, `json_object`, or plain mode is logged and retained only for that process, so capability changes are re-evaluated after a restart.
+| Variable | Example |
+| --- | --- |
+| `LLM_PRIMARY_BASE_URL` | `https://your-openai-compatible-endpoint/v1` |
+| `LLM_PRIMARY_API_KEY` | `your_primary_api_key` |
+| `LLM_PRIMARY_MODEL` | `your_model_name` |
+| `FACEBOOK_FETCHRSS_FEED_URL` | `https://fetchrss.com/feed/<your-feed-id>.rss` |
+| `BLUESKY_HANDLE` | `your-handle.bsky.social` |
+| `BLUESKY_APP_PASSWORD` | `your_app_password` |
 
-Required values for a live deployment:
+Keep `PUBLISH_DRY_RUN=true` for initial verification.
 
-| Variable | Description | Placeholder example |
-|---|---|---|
-| `LLM_PRIMARY_BASE_URL` | OpenAI-compatible LLM API endpoint | `https://your-openai-compatible-endpoint/v1` |
-| `LLM_PRIMARY_API_KEY` | LLM API key | `your_primary_api_key` |
-| `LLM_PRIMARY_MODEL` | LLM model name | `your_model_name` |
-| `FACEBOOK_FETCHRSS_FEED_URL` | TW Facebook FetchRSS feed URL | `https://fetchrss.com/feed/<your-feed-id>.rss` |
-| `BLUESKY_HANDLE` | Bluesky publishing handle | `your-handle.bsky.social` |
-| `BLUESKY_APP_PASSWORD` | Bluesky App Password | `your_app_password` |
-
-Keep `PUBLISH_DRY_RUN=true` for the first run. Switch to `false` only after logs, database writes, and post formatting have been checked.
-
-## 4. Compose deployment
+## 4. Compose file & start
 
 Create `<project-root>/compose.yaml`:
 
@@ -96,85 +68,62 @@ services:
       - <project-root>/data:/app/data
 ```
 
-Then start the project:
+Start the container:
 
 ```bash
 cd <project-root>
 docker compose up -d
-```
-
-## 5. First verification
-
-Inspect logs:
-
-```bash
 docker logs --tail 100 r1999-code-bot
 ```
 
-Expected dry-run behavior:
+## 5. Verify & go live
 
-```text
-R1999 Code Bot starting
-Cycle 1: collecting...
-Publisher: dry-run, not posting
-Cycle complete. Next run in 6 hours.
-```
-
-Check the database:
+Inspect the SQLite DB after the first cycle (uses Python's built-in `sqlite3`, since the slim image does not ship the `sqlite3` CLI):
 
 ```bash
-docker exec -it r1999-code-bot sqlite3 /app/data/r1999_codes.db
-.tables
-SELECT COUNT(*) FROM raw_posts;
-SELECT COUNT(*) FROM extracted_codes;
-.exit
+docker exec -i r1999-code-bot python - <<'PY'
+import sqlite3
+conn = sqlite3.connect("/app/data/r1999_codes.db")
+print("runs:", conn.execute("SELECT id, status, posts_collected, codes_inserted, error FROM pipeline_runs ORDER BY id DESC LIMIT 3").fetchall())
+print("states:", conn.execute("SELECT publish_state, COUNT(*) FROM extracted_codes GROUP BY publish_state").fetchall())
+print("llm_completions:", conn.execute("SELECT COUNT(*) FROM llm_post_completions").fetchone()[0])
+print("dry_run_preview:", conn.execute("SELECT status, substr(request_text, 1, 120) FROM publish_attempts ORDER BY id DESC LIMIT 2").fetchall())
+PY
 ```
 
-## 6. Maintenance
+Pre-live checklist:
 
-Update source and rebuild:
+- [ ] `pipeline_runs` shows `status='done'` with no unexpected `*_source_unavailable` errors.
+- [ ] First-run snapshots from sources without prior checkpoints are tagged `publish_state='baseline_suppressed'` (not queued as new).
+- [ ] `llm_post_completions` is populated for processed posts.
+- [ ] Formatted `dry_run` preview (in logs or `publish_attempts`) looks clean and within Bluesky's 300-grapheme limit.
+- [ ] `.env` stays outside the repo and uses a Bluesky App Password.
+
+Switch `PUBLISH_DRY_RUN=false` in `<project-root>/.env` and recreate the container:
 
 ```bash
-cd <project-root>/repo
-git pull --ff-only
-docker build -t r1999-code-bot .
-
 cd <project-root>
 docker compose up -d --force-recreate
 ```
 
-Back up the database before destructive maintenance:
+## 6. Upgrade & backup
 
 ```bash
 mkdir -p <project-root>/backups
 cp <project-root>/data/r1999_codes.db <project-root>/backups/r1999_codes_$(date +%Y%m%d).db
+
+cd <project-root>/repo && git pull --ff-only && docker build -t r1999-code-bot .
+cd <project-root> && docker compose up -d --force-recreate
 ```
 
-Raw-payload and LLM-attempt retention cleanup runs automatically at the end of every cycle. The optional `scripts/cleanup_raw_data.py` wrapper exists only on the development branch; the public release image intentionally excludes development scripts.
-
-## Transport checkpoint migration
-
-The existing checkpoint row is retained. Fandom, Pocket Tactics, and Bahamut store `jina` and `direct` evidence in `cursor_json.transport_slots`; only the transport that completed validation and durable raw ingestion advances its slot. A legacy flat hash is bound to the first validated transport only. Review `transport=... slot=...` log fields after the first fallback or provider switch.
+Schema and checkpoint migrations (including Bahamut `jina`/`direct` transport slots and `raw_posts` baseline columns) run automatically on startup. Keep the existing database file.
 
 ## Troubleshooting
 
-| Problem | Check |
-|---|---|
-| Container restarts immediately | `docker logs r1999-code-bot`; missing required env values are the most common cause. |
-| `MissingEnvError` | Fill `LLM_PRIMARY_*`, `FACEBOOK_FETCHRSS_FEED_URL`, and live Bluesky values if live publishing is enabled. |
-| LLM connection failure | Confirm the endpoint is reachable from the DSM host and is OpenAI-compatible. |
-| Facebook source has no data | Confirm the FetchRSS feed URL is reachable from the DSM host. |
-| Bluesky post failure | Confirm `BLUESKY_APP_PASSWORD` is an App Password, not the account login password. |
-| Env changes not applied | Recreate the compose project with `docker compose up -d --force-recreate`. |
-| No disk space | Clean unused Docker images / containers and inspect the mounted data directory size. |
-
-## Pre-live checklist
-
-- [ ] Docker image `r1999-code-bot` builds successfully.
-- [ ] Env file is outside the repository and contains no committed secrets.
-- [ ] `LLM_PRIMARY_BASE_URL`, `LLM_PRIMARY_API_KEY`, and `LLM_PRIMARY_MODEL` are set.
-- [ ] `FACEBOOK_FETCHRSS_FEED_URL` is set to the deployer's own feed URL.
-- [ ] `PUBLISH_DRY_RUN=true` first-run logs are healthy.
-- [ ] Database tables, including `llm_post_completions`, are created in the mounted data directory.
-- [ ] First snapshots from evergreen-page sources are baseline-suppressed; later cycles show durable LLM completion only after persistence.
-- [ ] Post format is checked before switching `PUBLISH_DRY_RUN=false`.
+| Symptom | Check |
+| --- | --- |
+| Container restarts with `MissingEnvError` | Verify `LLM_PRIMARY_*`, `FACEBOOK_FETCHRSS_FEED_URL`, and Bluesky creds (when `PUBLISH_DRY_RUN=false`). |
+| `reddit_source_unavailable` | Test Arctic Shift reachability from NAS egress, or set `ENABLE_REDDIT=false` (Bahamut still covers GL). |
+| `bahamut_source_unavailable` | Switch `BAHAMUT_FETCH_PROVIDER=desktop_html` for direct fallback, or `ENABLE_BAHAMUT=false`. |
+| Bluesky auth error | Confirm `BLUESKY_APP_PASSWORD` is an App Password, not the account login password. |
+| `.env` edits not applied | Run `docker compose up -d --force-recreate`. |

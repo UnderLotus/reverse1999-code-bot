@@ -24,7 +24,7 @@ from datetime import date as _date
 from urllib.parse import parse_qs, urlparse
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, CData, NavigableString
 
 import config
 from collectors.retry import fetch_with_retry
@@ -326,6 +326,106 @@ def _build_synthetic_post(
         "media_urls": media_urls,
         "source_parent_hash": parent_hash,
     }
+
+
+_CELL_BLOCK_TAGS = frozenset({"br", "div", "p", "li", "tr"})
+_VISIBLE_TEXT_TYPES = (NavigableString, CData, str)
+
+
+def _html_cell_text(cell) -> str:
+    """Extract clean single-line text from one HTML table cell.
+
+    Inline tags (e.g. ``<b>台</b><b>服</b>``) concatenate without inserting
+    spurious spaces, while ``<br>`` and block elements (``<div>``, ``<p>``)
+    separate segments with a single space. Non-rendered BeautifulSoup string
+    nodes (such as ``Comment``) are ignored just like ``Tag.get_text()``.
+    """
+    parts: list[str] = []
+
+    def _walk(node) -> None:
+        if isinstance(node, str):
+            if type(node) in _VISIBLE_TEXT_TYPES:
+                parts.append(node)
+            return
+        name = getattr(node, "name", None)
+        if name in {"script", "style", "noscript"}:
+            return
+        if name == "br":
+            parts.append(" ")
+            return
+        is_block = name in _CELL_BLOCK_TAGS
+        if is_block and parts:
+            parts.append(" ")
+        for child in getattr(node, "children", ()):
+            _walk(child)
+        if is_block:
+            parts.append(" ")
+
+    _walk(cell)
+    return " ".join("".join(parts).split())
+
+
+def _render_bahamut_table_lines(table) -> list[str]:
+    """Render an HTML table as pipe-delimited rows, keeping column boundaries."""
+    rows: list[list[str]] = []
+    for tr in table.find_all("tr"):
+        direct_cells = tr.find_all(["th", "td"], recursive=False)
+        cells = [_html_cell_text(cell) for cell in (direct_cells or tr.find_all(["th", "td"]))]
+        if any(cells):
+            rows.append(cells)
+
+    if not rows:
+        return []
+
+    lines: list[str] = []
+    start_idx = 0
+    if (
+        len(rows) >= 2
+        and len(rows[0]) == 1
+        and len(rows[1]) >= 2
+        and rows[1][0] == ""
+        and rows[1][1] == "更新日"
+    ):
+        # Emit the server anchor before the pipe-delimited header so
+        # split_bahamut_sections splits cleanly at the table boundary while
+        # keeping the full column header inside each server section.
+        lines.append(f"{rows[0][0]}更新日")
+        lines.append(f"| {' | '.join(rows[1])} |")
+        start_idx = 2
+
+    for row in rows[start_idx:]:
+        if len(row) == 1:
+            lines.append(row[0])
+        else:
+            lines.append(f"| {' | '.join(row)} |")
+    return lines
+
+
+def _render_bahamut_html_text(root) -> str:
+    """Render Bahamut post HTML to text while preserving table columns."""
+    if root.find("table") is None:
+        return root.get_text("\n", strip=True)
+
+    lines: list[str] = []
+
+    def _walk(node) -> None:
+        if isinstance(node, str):
+            if type(node) in _VISIBLE_TEXT_TYPES:
+                text = node.strip()
+                if text:
+                    lines.append(text)
+            return
+        name = getattr(node, "name", None)
+        if name in {"script", "style", "noscript"}:
+            return
+        if name == "table":
+            lines.extend(_render_bahamut_table_lines(node))
+            return
+        for child in getattr(node, "children", ()):
+            _walk(child)
+
+    _walk(root)
+    return "\n".join(lines)
 
 
 def _text_sha256(text: str) -> str:
@@ -775,7 +875,7 @@ class BahamutCollector:
         section, article = sections[0], articles[0]
         if article not in section.find_all("article"):
             raise BahamutReaderError("reader_identity:article_outside_section")
-        nl_text = article.get_text("\n", strip=True)
+        nl_text = _render_bahamut_html_text(article)
         compact = article.get_text(strip=True)
         if not compact:
             raise BahamutReaderError("reader_empty_content")
@@ -1031,7 +1131,7 @@ class BahamutCollector:
         if len(compact_text) < 10:
             return []
 
-        nl_text = body.get_text("\n", strip=True)
+        nl_text = _render_bahamut_html_text(body)
 
         post_headers = soup.find_all("div", class_="c-post__header")
         header = post_headers[0] if post_headers else None

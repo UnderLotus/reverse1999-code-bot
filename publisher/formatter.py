@@ -40,50 +40,41 @@ def _normalize_expiry_hint(server: str, expiry_hint: str | None = None) -> str |
     return expiry_hint
 
 
+_SENTENCE_PUNCT_RE = re.compile(r"[。！？!?；;\n\r\t]")
+
+
 def _is_likely_redeem_code(code: str) -> bool:
-    """
-    Predicate: does this string look like a redeem code worth formatting?
+    """Predicate: does this string look like a redeemable code worth publishing?
 
-    Per t_fe78c8ec Warning 1: the health check loads entries from DB and
-    fixture. Fixture rows carry ``is_redeem_code`` / ``code_type`` flags
-    authored by the test team. Without this filter, the formatter was
-    trying to render non-redeem-code content (e.g. fullwidth Chinese
-    sentences, multi-token Japanese text, random prose) as if they were
-    codes. That made the smoke test misleading.
+    Reverse: 1999 uses both ASCII tokens (``1999GIFT``, ``573PJJWU``,
+    ``PAPILLONRIPPLE``) and natural-language Japanese/Chinese phrases
+    (``バタフライ効果``, ``鉄線描``, ``不可回溯地``, ``貓貓警官梁月``).
 
-    Rules (in order):
-      1. Empty / whitespace-only → not a code.
-      2. Whitespace inside → almost certainly a sentence, not a code.
-      3. Length > 64 → not a code (Bluesky's 300-grapheme budget can
-         never carry it without truncation; the formatter would mark
-         it ``skipped``).
-      4. Must contain at least one ASCII letter or digit OR be
-         identifiable as a structured token (e.g. dash-separated
-         alphanumeric). Pure fullwidth / decorative unicode (emoji,
-         punctuation, fullwidth Latin-only) is excluded — those are
-         prose, not codes.
-
-    Returns:
-        True iff the input passes all four rules.
+    Rules:
+      1. Non-empty after stripping.
+      2. No newlines, tabs, or sentence-ending punctuation (``。！？!?；;``).
+      3. Hard length cap of 64 characters (must fit comfortably in a 300-grapheme post).
+      4. Must contain at least one letter, digit, or CJK/Kana ideograph (excludes
+         pure punctuation / emoji / decorative symbols).
+      5. At most 2 internal spaces (excludes multi-word prose sentences while
+         allowing rare short spaced promo phrases).
     """
     if not code:
         return False
-    text = str(code)
-    if not text or not text.strip():
+    text = str(code).strip()
+    if not text:
         return False
-    # Rule 2: any whitespace inside → sentence, not a code
-    if any(ch.isspace() for ch in text):
-        return False
-    # Rule 3: hard length cap
     if len(text) > 64:
         return False
-    # Rule 4: must contain at least one ASCII letter or digit.
-    # Fullwidth CJK or fullwidth Latin alone is excluded.
-    has_ascii_alnum = any(
-        ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ("0" <= ch <= "9")
+    if _SENTENCE_PUNCT_RE.search(text):
+        return False
+    if text.count(" ") > 2:
+        return False
+    has_word_char = any(
+        unicodedata.category(ch)[0] in ("L", "N")
         for ch in text
     )
-    return has_ascii_alnum
+    return has_word_char
 
 
 def _count_graphemes(text: str) -> int:
@@ -233,48 +224,20 @@ def _source_short_label(entry: dict) -> str | None:
 
 def _fallback_short_label(entry: dict) -> str | None:
     """Minimal in-formatter fallback used only when collectors.source_labels
-    cannot be imported. Kept narrow on purpose so the formatter is never
-    the source of a new label — collectors.source_labels is canonical."""
+    cannot be imported."""
     platform = str(entry.get("platform", "")).lower()
     server = str(entry.get("server", "")).upper()
     url = str(
         entry.get("source_url") or entry.get("post_url") or ""
     ).lower()
-    # Server-agnostic URL fragments (single source of truth per domain).
-    if "reverse1999.wikiru.jp" in url or "wikiru" in url:
+    if platform == "wikiru_jp" or "reverse1999.wikiru.jp" in url:
         return "JP-Wikiru"
-    if "reverse1999.fandom.com" in url or "fandom" in url:
-        return "GL-Fandom"
-    if "forum.gamer.com.tw" in url:
+    if platform == "reddit_gl" or "reddit.com/r/reverse1999" in url:
+        return "GL-Reddit"
+    if platform == "bahamut" or "forum.gamer.com.tw" in url:
         return "Bahamut"
-    # Facebook TW: URL fragment + server guard (server=TW only).
-    if "facebook.com/reverse1999" in url and server == "TW":
-        return "TW-Facebook"
-    if platform == "facebook" and server == "TW":
-        return "TW-Facebook"
-    if platform == "bahamut":
-        return "Bahamut"
-    # X / Nitter: prefer the URL account handle when present; fall
-    # back to the server when the URL has no specific account.
-    if "reverse1999_jp" in url:
-        return "JP-X"
-    if "reverse1999_gl" in url:
-        return "GL-X"
-    on_x_domain = (
-        "nitter." in url
-        or "x.com/" in url
-        or "twitter.com/" in url
-    )
-    if on_x_domain:
-        if server == "JP":
-            return "JP-X"
-        if server in ("GL", "EN"):
-            return "GL-X"
-    if platform == "twitter":
-        if server == "JP":
-            return "JP-X"
-        if server in ("GL", "EN"):
-            return "GL-X"
+    if platform == "facebook" or "facebook.com/reverse1999" in url:
+        return "TW-Facebook" if (not server or server == "TW") else None
     return None
 
 
@@ -353,18 +316,22 @@ def format_cross_server_composite_post(
     if not all_codes:
         return None, [], {}
 
-    # Group by server, preserving input order. EN is normalised to GL.
+    # Group by server in canonical display order (TW -> JP -> GL), preserving
+    # input order within each server. EN is normalized to GL.
     from collections import OrderedDict
-    by_server: dict[str, list[dict]] = OrderedDict()
+    grouped: dict[str, list[dict]] = {}
     for entry in all_codes:
         srv = str(entry.get("server", "")).upper()
         if srv == "EN":
             srv = "GL"
-        if not srv:
+        if srv not in {"TW", "JP", "GL"}:
             continue
-        if srv not in by_server:
-            by_server[srv] = []
-        by_server[srv].append(entry)
+        grouped.setdefault(srv, []).append(entry)
+
+    by_server: dict[str, list[dict]] = OrderedDict()
+    for canonical in ("TW", "JP", "GL"):
+        if canonical in grouped:
+            by_server[canonical] = grouped[canonical]
 
     if not by_server:
         return None, [], {}

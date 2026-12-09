@@ -9,12 +9,10 @@ import config
 from filters.signals import evaluate_all_signals
 
 _LLM_DIRECT_PLATFORMS = frozenset({
-    "twitter",
     "facebook",
     "bahamut",
     "wikiru_jp",
-    "fandom_gl",
-    "pockettactics_gl",
+    "reddit_gl",
 })
 
 

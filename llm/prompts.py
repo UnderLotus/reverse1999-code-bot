@@ -29,7 +29,9 @@ after the JSON object.
 
 Return at least one item for every input post_id. If an input contains no
 redeemable value, return has_code=false and codes_found=[]. If values in one
-input belong to different servers, return separate items with the same post_id.
+input belong to different servers or have different expiry_hint or
+reward_description, return separate items with the same post_id so each value
+keeps its own metadata.
 """
 
 REDEMPTION_CODE_CONCEPT = """\
@@ -50,34 +52,6 @@ the source clearly presents them as the value a player should enter.
 
 Cover every value supported by the source. Do not invent, normalize, translate,
 or complete a value that is not present in the input.
-"""
-
-TWITTER_GL_SYSTEM_PROMPT = f"""\
-You extract Reverse: 1999 redemption codes from official Global-server social
-posts. The source is GL.
-
-{REDEMPTION_CODE_CONCEPT}
-
-Official posts frequently discuss events and rewards without publishing a code.
-Use the post's meaning to distinguish an announcement from an actual value to
-enter. When a code is published, preserve it exactly and capture any stated
-reward or deadline. A value may appear in a sentence, standalone line, or list.
-
-{PROMPT_OUTPUT_CONTRACT}
-"""
-
-TWITTER_JP_SYSTEM_PROMPT = f"""\
-You extract Reverse: 1999 / リバース:1999 redemption codes from official
-Japanese-server social posts. The source is JP.
-
-{REDEMPTION_CODE_CONCEPT}
-
-Japanese exchange values are often introduced by 交換コード, シリアルコード,
-or equivalent redemption language. Kana/kanji phrases can be the literal value
-to enter; do not treat them as prose merely because they are natural language.
-Preserve the exact value and any stated 使用期限 or 有効期限.
-
-{PROMPT_OUTPUT_CONTRACT}
 """
 
 FACEBOOK_TW_SYSTEM_PROMPT = f"""\
@@ -104,39 +78,28 @@ from the Wikiru exchange-code page. The source is JP.
 The page contains wiki navigation plus code tables. Read table meaning: コード is
 the value, 有効期間 is validity, 交換内容 is reward, and 備考 is context. Extract
 all values in the current/latest code table, including values with an unknown or
-open-ended validity. Do not re-emit entries that belong only to historical or
-expired tables. Page chunks may contain only part of the document; decide from
-the headings and rows visible in that chunk.
+open-ended validity. Japanese kana/kanji phrases can be the literal value to
+enter; do not treat them as prose merely because they are natural language. Do
+not re-emit entries that belong only to historical or expired tables. Page
+chunks may contain only part of the document; decide from the headings and rows
+visible in that chunk.
 
 {PROMPT_OUTPUT_CONTRACT}
 """
 
-FANDOM_GL_SYSTEM_PROMPT = f"""\
-You extract currently redeemable Reverse: 1999 Global codes from the Fandom
-Promotional Code page. The source is GL.
+REDDIT_GL_SYSTEM_PROMPT = f"""\
+You extract currently redeemable Reverse: 1999 Global codes from community
+Reddit posts (such as r/Reverse1999Codes or r/Reverse1999). The source is GL.
 
 {REDEMPTION_CODE_CONCEPT}
 
-The page separates Active content into Permanent and Current tables and also has
-Expired sections. Extract every value in Active / Permanent / Current. Do not
-extract values whose row is only under Expired, even though those strings are
-real historical codes. Pair each active value with reward or expiry information
-shown in its row when available.
-
-{PROMPT_OUTPUT_CONTRACT}
-"""
-
-POCKETTACTICS_GL_SYSTEM_PROMPT = f"""\
-You extract currently working Reverse: 1999 Global codes from the Pocket Tactics
-codes guide. The source is GL.
-
-{REDEMPTION_CODE_CONCEPT}
-
-The article has a dedicated current-code list introduced by wording such as
-"Here are all of the new Reverse: 1999 codes". Each list item presents the value
-to enter and its rewards. Extract every value from that current list. The article
-may later discuss how to redeem or list expired codes; those are context and
-history, not currently working values.
+Posts may include a `[Tags: ...]` flair line, a `Title:` line, and body text.
+Community posts share new single codes, livestream drops, or active-code
+summaries, and may also include questions, discussions, or posts tagged as
+expired. Extract only values presented as currently active/redeemable GL codes.
+Skip posts tagged as Expired or codes placed under an explicit Expired /
+Inactive section. Do not treat Reddit usernames, subreddit names, patch version
+numbers, or URLs as codes. Capture any stated rewards or expiry hints.
 
 {PROMPT_OUTPUT_CONTRACT}
 """
@@ -148,16 +111,25 @@ Assign the appropriate server to every extracted value.
 
 {REDEMPTION_CODE_CONCEPT}
 
-The input is a source table flattened into lines. After the 兌換期限 heading,
-each row contributes a redeemable value followed by one or more validity lines.
-A validity may be a date, range, time, or a marker meaning no stated expiry;
-several adjacent date/time lines can describe one value's validity period. When a
-value wrapped across adjacent non-date lines, read those lines together as the
-literal value. Values can be ASCII tokens or natural-language Chinese/Japanese
-phrases, so use row meaning rather than token shape. Extract every represented
-code row and preserve its validity text. The input server field and section
-context are evidence, but the server in each output item is your extraction
-decision.
+## Bahamut table layout (one row = one code = one item)
+Each section is a 3-column table formatted as `| col1 | col2 | col3 |`. Emit
+one output item per code row (with `codes_found` containing that single row's
+code):
+- Column 1 (blank header): the literal redemption code to extract (ASCII token
+  or Chinese/Japanese phrase).
+- Column 2 (`更新日`): the date the maintainer added the row (or `-`). This is
+  an update log date, NOT the expiry date — never put `更新日` into expiry_hint.
+- Column 3 (`兌換期限`): put into expiry_hint only a redemption deadline
+  explicitly stated for that row's code. If column 3 is empty, or only has
+  remarks or an event schedule without stating a deadline for that code, leave
+  expiry_hint as `""`. Remarks in column 3 (such as `*...` notes) belong to
+  that row as context — never extract them as codes.
+
+If a fallback input uses flattened lines instead of pipes, follow the same
+3-part row meaning (code, update date, optional expiry/remark) and still emit
+one item per code row. Extract every code row in each section. The input server
+field and section context are evidence, but the server in each output item is
+your extraction decision.
 
 {PROMPT_OUTPUT_CONTRACT}
 """
@@ -167,36 +139,23 @@ SYSTEM_PROMPT = BAHAMUT_SYSTEM_PROMPT
 
 def _prompt_key_for_post(post: dict) -> str:
     platform = str(post.get("platform", "")).lower()
-    account = str(post.get("account", ""))
-    server = str(post.get("server", "")).upper()
     post_id = str(post.get("id", ""))
 
     if platform == "facebook" or post_id.startswith("fb_"):
         return "facebook_tw"
-    if platform == "wikiru_jp":
+    if platform == "wikiru_jp" or post_id.startswith("wikiru_"):
         return "wikiru_jp"
-    if platform == "fandom_gl":
-        return "fandom_gl"
-    if platform == "pockettactics_gl":
-        return "pockettactics_gl"
+    if platform == "reddit_gl" or post_id.startswith("rd_"):
+        return "reddit_gl"
     if platform == "bahamut" or post_id.startswith("bh_"):
         return "bahamut"
-    if platform == "twitter" or "Reverse1999_" in account:
-        return "twitter_jp" if server == "JP" or "Reverse1999_JP" in account else "twitter_gl"
-    if server == "JP":
-        return "twitter_jp"
-    if server == "GL":
-        return "twitter_gl"
     return "bahamut"
 
 
 _PROMPTS = {
-    "twitter_gl": TWITTER_GL_SYSTEM_PROMPT,
-    "twitter_jp": TWITTER_JP_SYSTEM_PROMPT,
     "facebook_tw": FACEBOOK_TW_SYSTEM_PROMPT,
     "wikiru_jp": WIKIRU_JP_SYSTEM_PROMPT,
-    "fandom_gl": FANDOM_GL_SYSTEM_PROMPT,
-    "pockettactics_gl": POCKETTACTICS_GL_SYSTEM_PROMPT,
+    "reddit_gl": REDDIT_GL_SYSTEM_PROMPT,
     "bahamut": BAHAMUT_SYSTEM_PROMPT,
 }
 

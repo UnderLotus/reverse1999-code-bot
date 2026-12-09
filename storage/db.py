@@ -15,6 +15,13 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import config
+from storage.expiry import (
+    _HINT_NEVER,  # noqa: F401
+    _HINT_UNKNOWN,  # noqa: F401
+)
+from storage.expiry import (
+    parse_expiry_hint as _parse_expiry_hint,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +94,18 @@ def init_db():
         table="extracted_codes",
         column="publish_suppressed_reason",
         ddl="ALTER TABLE extracted_codes ADD COLUMN publish_suppressed_reason TEXT NULL",
+    )
+    _ensure_column(
+        conn,
+        table="raw_posts",
+        column="baseline_suppressed_reason",
+        ddl="ALTER TABLE raw_posts ADD COLUMN baseline_suppressed_reason TEXT NULL",
+    )
+    _ensure_column(
+        conn,
+        table="raw_posts",
+        column="ingested_run_id",
+        ddl="ALTER TABLE raw_posts ADD COLUMN ingested_run_id INTEGER NULL",
     )
 
     # ── t_a212d9d6 Fix #3 + Fix #4: idempotent migrations for the
@@ -993,11 +1012,9 @@ def _ensure_unique_index_nocase(
     )
 
 
-# ── app_settings (t_f8b16b11 F3) ─────────────────────────────────────────────
-# Key/value table for one-shot operator-facing markers that must survive
-# container restarts. Use cases: "first-run health check has been published",
-# future feature flags, etc. The schema enforces key uniqueness; we do an
-# UPSERT-by-key here so writes are idempotent across process restarts.
+# ── app_settings ─────────────────────────────────────────────────────────────
+# Key/value table for lightweight runtime flags/metadata that must survive
+# container restarts. Writes use UPSERT-by-key so updates are idempotent.
 
 def get_setting(key: str, default: str | None = None) -> str | None:
     """
@@ -1124,279 +1141,19 @@ def get_coarse_filter_passed_since(since: str) -> list:
 
 # ── extracted_codes ──────────────────────────────────────────────────────────
 
-# Compiled regexes for expiry parsing (module-level, compiled once).
-_RE_ISO       = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")        # YYYY-MM-DD
-_RE_SLASH_Y   = re.compile(r"^(\d{4})/(\d{1,2})/(\d{1,2})$")       # YYYY/M/D
-_RE_SLASH_MD  = re.compile(r"^(\d{1,2})/(\d{1,2})$")                # M/D  (current or next year)
-_RE_DASHES    = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")        # same as ISO, already covered
-# Composite-hint splitter. Splits a multi-date hint like "5/25 4/26" or
-# "5/25~5/31" on whitespace, tilde, comma, en-dash, em-dash. We intentionally
-# do NOT split on bare "-" because that would mangle YYYY-MM-DD tokens; the
-# composite path runs only after the single-date branches have failed to
-# match, so an ISO date has already been handled by the time we reach here.
-_COMPOSITE_SEP = re.compile(r"[\s,~–—]+")
-# Range sub-splitter for a single token like "5/25-5/31" (NOT YYYY-MM-DD
-# because that branch has already consumed the token). Only consulted when
-# the token contains "-" but did not match the ISO/YMD patterns.
-_COMPOSITE_RANGE_SEP = re.compile(r"-")
-# Sentinel values.
-_HINT_NEVER   = frozenset({"never", "無期限", "無限期", "no expiry", "永久", "无限期"})
-_HINT_UNKNOWN = frozenset({"-", "", "unknown", "none"})
-
-
-# Bahamut canonical thread URL (set by config). The legacy collector used to
-# fetch ``REDEEM_CODE_THREAD + "&last=1"`` as a second request; the
-# SeSe-maintained first-floor-only collector (commit 3495908) does not.
-# The defensive guard in ``upsert_raw_post`` below rejects any URL whose
-# query string contains ``&last=1`` / ``?last=1`` so that even if a future
-# refactor accidentally re-introduces the extra fetch, the ghost rows
-# cannot enter the pipeline.
-#
-# Pattern is intentionally narrow — we only flag the known-legacy tail-page
-# parameter. A bare ``last=`` (e.g. inside a path) is left alone.
 _LAST1_URL_RE = re.compile(r"[?&]last=1(?:&|$)")
 
 
 def is_bahamut_last1_url(url: str | None) -> bool:
-    """True iff ``url`` is a Bahamut thread fetch with the legacy ``&last=1`` tail-page param.
-
-    Returns False for None, empty, or any URL that does not match the
-    ``&last=1`` / ``?last=1`` pattern. Used by the defense-in-depth guard
-    in ``upsert_raw_post`` to refuse inserting ghost rows that the legacy
-    extra-fetch would have produced.
-    """
+    """True iff ``url`` is a Bahamut thread fetch with the legacy ``&last=1`` param."""
     if not url:
         return False
     return bool(_LAST1_URL_RE.search(url))
 
 
-def _parse_single_date_token(token: str) -> datetime | None:
-    """Parse a single date token to a timezone-aware datetime at 23:59:59 UTC, or None.
-
-    Accepts the three single-date formats handled by ``parse_expiry_hint``:
-      * YYYY-MM-DD
-      * YYYY/M/D
-      * M/D   (current year only)
-
-    Invalid calendar dates (e.g. 2/30) and unparseable tokens return None —
-    they do not raise. Used by the composite-hint path so the splitter can
-    skip non-date tokens gracefully.
-    """
-    token = token.strip()
-    if not token:
-        return None
-
-    m = _RE_ISO.match(token)
-    if m:
-        try:
-            return datetime(
-                int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                23, 59, 59, tzinfo=UTC,
-            )
-        except ValueError:
-            return None
-
-    m = _RE_SLASH_Y.match(token)
-    if m:
-        try:
-            return datetime(
-                int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                23, 59, 59, tzinfo=UTC,
-            )
-        except ValueError:
-            return None
-
-    m = _RE_SLASH_MD.match(token)
-    if m:
-        now = _now()
-        try:
-            return datetime(
-                now.year, int(m.group(1)), int(m.group(2)),
-                23, 59, 59, tzinfo=UTC,
-            )
-        except ValueError:
-            return None
-
-    return None
-
-
-def _parse_composite_expiry_tokens(hint: str) -> list[datetime]:
-    """Split a composite expiry hint like ``5/25 4/26`` or ``5/25~5/31`` and
-    return all successfully-parsed date tokens as a list of UTC datetimes.
-
-    Splitting rules (chosen from observed live LLM outputs):
-      * Whitespace, tilde ``~``, comma ``,``, en-dash ``–``, em-dash ``—`` are
-        all treated as token separators.
-      * Tokens containing a bare ``-`` (e.g. ``5/25-5/31``) are sub-split on
-        the last ``-`` so a range like ``5/25-5/31`` is read as ``5/25`` and
-        ``5/31``. YYYY-MM-DD tokens are NOT reached here because the
-        single-date branches above consume them first.
-      * Tokens that are not parseable as dates (e.g. ``4:00``, ``PM``) are
-        skipped silently — they do not disqualify the whole hint.
-
-    Order is preserved as parsed (i.e. left-to-right of the original hint).
-    The caller decides which date to use as the expiry.
-    """
-    if not hint:
-        return []
-
-    raw_tokens = _COMPOSITE_SEP.split(hint)
-    parsed: list[datetime] = []
-    for tok in raw_tokens:
-        tok = tok.strip()
-        if not tok:
-            continue
-        dt = _parse_single_date_token(tok)
-        if dt is not None:
-            parsed.append(dt)
-            continue
-        # Range sub-splitter: "5/25-5/31" is two M/D tokens, not a single
-        # malformed date. Only reached when the token contains "-" but did
-        # not match the single-date patterns (so YYYY-MM-DD has already
-        # been handled upstream).
-        if "-" in tok:
-            head, tail = tok.rsplit("-", 1)
-            dt_head = _parse_single_date_token(head)
-            dt_tail = _parse_single_date_token(tail)
-            if dt_head is not None and dt_tail is not None:
-                parsed.append(dt_head)
-                parsed.append(dt_tail)
-    return parsed
-
-
-def parse_expiry_hint(hint: str) -> str | None:
-    """
-    Parse a human-readable expiry hint into an ISO-8601 timestamp.
-
-    Returns None when:
-      - hint is absent / empty / unknown sentinel
-      - the date cannot be parsed into a valid calendar date
-
-    Conservative policy: when the parsed date is unambiguously in the past
-    (before today), return the *actual past timestamp* so the existing
-    ``ec.expiry_parsed > datetime('now')`` filter in ``get_unpublished_codes``
-    excludes the code from the publish queue. Returning None would collide
-    with the "never" / unknown-sentinel semantics (where NULL = no expiry
-    info = always publishable) and let past codes silently re-enter the queue.
-    For ambiguous M/D-without-year hints, use the current year only — do NOT
-    auto-advance to the next year. If the current-year M/D is in the past, the
-    code is treated as expired and excluded from the publish queue.
-
-    Composite hint policy
-    ---------------------
-    Some live LLM outputs emit more than one date in a single ``expiry_hint``
-    field, e.g. ``"5/25 4/26"`` (two separate events referenced in the same
-    post) or ``"5/25~5/31"`` (a date range). The single-date branches above
-    do not match these strings (anchored regexes), so without composite
-    handling they would fall through to ``None`` — letting past dates sit
-    in the publish queue forever.
-
-    We apply a *most-conservative* policy: split the hint into date tokens
-    and parse each individually. Then:
-      * If ANY token resolves to a past timestamp, return the most-recent
-        past timestamp (closest to now). This guarantees that an expired
-        date anywhere in the hint excludes the code — the row never gets
-        published.
-      * If all tokens resolve to future timestamps, return the LATEST
-        (i.e. the actual expiry of a range like ``5/25~5/31`` or the most
-        permissive future date for a multi-event post).
-      * If no token parses at all, fall through to ``None`` (same as the
-        pre-existing unparseable path).
-
-    The explicit goal is: **expired codes must not be silently treated as
-    permanently publishable due to a composite hint.** This is the audit
-    requirement (t_ca338fc7 B1).
-
-    Supported formats
-    ----------------
-    ============================  ===========================
-    Format                         Example
-    ============================  ===========================
-    ISO 8601                       ``2025-05-25``
-    Slash with year                ``2025/5/25``
-    Month/Day (no year)            ``5/25``  → 2025-05-25 (past if <= now)
-    Composite (space-separated)    ``5/25 4/26``  → most conservative
-    Composite (tilde range)        ``5/25~5/31``  → 5/31 (or past)
-    Composite (hyphen range)       ``5/25-5/31``  → 5/31 (or past)
-    Sentinel                       ``never``, ``-``
-    ============================  ===========================
-    """
-    if not hint:
-        return None
-    hint = str(hint).strip()
-
-    if hint in _HINT_UNKNOWN or hint.lower() in _HINT_UNKNOWN:
-        return None
-    if hint in _HINT_NEVER or hint.lower() in _HINT_NEVER:
-        # Sentinel "never" — leave expiry_parsed as NULL (NULL = never expires in queries)
-        return None
-
-    # ── YYYY-MM-DD ────────────────────────────────────────────────────────────
-    m = _RE_ISO.match(hint)
-    if m:
-        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        try:
-            dt = datetime(int(year), int(month), int(day), 23, 59, 59, tzinfo=UTC)
-        except ValueError:
-            return None
-        # Past dates: return the actual past timestamp (not None) so the
-        # ``ec.expiry_parsed > datetime('now')`` filter in
-        # ``get_unpublished_codes`` naturally excludes them. Returning None
-        # would collide with the "never" sentinel semantics and let
-        # expired codes silently re-enter the publish queue.
-        return dt.isoformat()
-
-    # ── YYYY/M/D ─────────────────────────────────────────────────────────────
-    m = _RE_SLASH_Y.match(hint)
-    if m:
-        year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
-        try:
-            dt = datetime(int(year), int(month), int(day), 23, 59, 59, tzinfo=UTC)
-        except ValueError:
-            return None
-        # See YYYY-MM-DD branch above for the rationale.
-        return dt.isoformat()
-
-    # ── M/D (no year) — current year only; past dates are expired ─────────
-    # Policy: M/D always resolves to the *current* year. If that date is in the
-    # past, the code is treated as expired and excluded from the publish queue.
-    # We do NOT auto-advance to next year: a past-date M/D is exactly the kind
-    # of code we should refuse to re-publish, not silently re-activate.
-    m = _RE_SLASH_MD.match(hint)
-    if m:
-        month, day = int(m.group(1)), int(m.group(2))
-        now = _now()
-        try:
-            dt = datetime(now.year, month, day, 23, 59, 59, tzinfo=UTC)
-        except ValueError:
-            # Invalid calendar date (e.g. 2/30). Treat as unparseable.
-            return None
-        # Return the actual past timestamp (not None) so the existing
-        # expiry_parsed filter naturally excludes it. See YYYY-MM-DD
-        # branch above for the rationale on avoiding None.
-        return dt.isoformat()
-
-    # ── Composite hint: multiple date tokens (e.g. "5/25 4/26", "5/25~5/31") ─
-    # The three single-date branches above are anchored (^...$) so they cannot
-    # match strings with embedded whitespace, tildes, or ranges. We hit this
-    # path only when the hint genuinely contains more than one date token —
-    # the live LLM has been observed to emit e.g. "5/25 4/26" (two events in
-    # the same post) and "5/25~5/31" (a range). Apply the most-conservative
-    # policy documented above.
-    composite = _parse_composite_expiry_tokens(hint)
-    if composite:
-        now = _now()
-        past = [d for d in composite if d <= now]
-        if past:
-            # Any past date triggers expired. Return the most-recent past
-            # timestamp (closest to now) so the filter in
-            # get_unpublished_codes excludes the row.
-            return max(past).isoformat()
-        # All future dates — return the latest, which is the actual expiry
-        # of a range or the most permissive date in a multi-event post.
-        return max(composite).isoformat()
-
-    return None
+def parse_expiry_hint(hint: str, *, now: datetime | None = None) -> str | None:
+    """Parse an expiry hint using ``storage.expiry.parse_expiry_hint``."""
+    return _parse_expiry_hint(hint, now=now if now is not None else _now())
 
 
 def insert_extracted_code(
@@ -1636,6 +1393,55 @@ def insert_extracted_code_with_provenance(
     return result
 
 
+def promote_same_cycle_baseline_suppression(
+    code_id: int,
+    observing_post_id: str,
+) -> bool:
+    """Promote a ``baseline_suppressed`` code back to ``'new'`` when a
+    non-baseline observation from the **same ingestion cycle** arrives later
+    (e.g. via Step 0 LLM retry).
+
+    Safety invariants:
+      * Only affects rows with ``published = 0`` and
+        ``publish_state = 'baseline_suppressed'``.
+      * Requires BOTH the canonical post and ``observing_post_id`` to carry a
+        non-null matching ``raw_posts.ingested_run_id``, so a later cycle's
+        evergreen-page re-observation NEVER un-suppresses historical baseline
+        codes.
+      * Does NOT overwrite canonical metadata (reward / expiry / source_url).
+
+    Returns ``True`` iff the canonical row was promoted.
+    """
+    if not code_id or not observing_post_id:
+        return False
+    conn = get_connection()
+    try:
+        cur = conn.execute(
+            """
+            UPDATE extracted_codes
+            SET publish_state = 'new',
+                publish_suppressed_reason = NULL
+            WHERE id = ?
+              AND published = 0
+              AND publish_state = 'baseline_suppressed'
+              AND EXISTS (
+                  SELECT 1
+                  FROM raw_posts rp_canon
+                  JOIN raw_posts rp_obs ON rp_obs.id = ?
+                  WHERE rp_canon.id = extracted_codes.post_id
+                    AND rp_canon.ingested_run_id IS NOT NULL
+                    AND rp_obs.ingested_run_id IS NOT NULL
+                    AND rp_canon.ingested_run_id = rp_obs.ingested_run_id
+              )
+            """,
+            (int(code_id), str(observing_post_id)),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 def mark_published(code_id: int):
     """Mark a code as published."""
     conn = get_connection()
@@ -1647,264 +1453,61 @@ def mark_published(code_id: int):
     conn.close()
 
 
-def get_unpublished_codes() -> list:
-    """Return codes not yet published, ordered by extraction time.
+def _unpublished_codes_query(limit: int = 0) -> list[dict]:
+    """Shared publish-queue query for unpublished, non-expired, valid-server codes.
 
-    t_2b0f061a: also excludes rows where ``publish_state != 'new'``
-    (e.g. ``'baseline_suppressed'`` from a Bahamut cold-start snapshot).
-    The default column value on a fresh schema is ``'new'`` so all
-    pre-existing rows remain publishable after the migration; the new
-    constraint is enforced for any row the pipeline explicitly tags as
-    suppressed (see ``insert_extracted_code(publish_state=...)`` and the
-    cold-start gate in ``main.py``).
-    """
-    conn = get_connection()
-    rows = conn.execute(
-        """
-        SELECT ec.*, rp.url as post_url
-        FROM extracted_codes ec
-        JOIN raw_posts rp ON rp.id = ec.post_id
-        WHERE ec.published = 0
-          AND (ec.expiry_parsed IS NULL OR ec.expiry_parsed > datetime('now'))
-          AND (ec.publish_state IS NULL OR ec.publish_state = 'new')
-          AND NOT EXISTS (
-              SELECT 1 FROM extracted_codes higher
-              WHERE higher.code = ec.code
-                AND CASE UPPER(higher.server)
-                      WHEN 'JP' THEN 3
-                      WHEN 'GL' THEN 2
-                      WHEN 'EN' THEN 2
-                      WHEN 'TW' THEN 1
-                      ELSE 0
-                    END > CASE UPPER(ec.server)
-                      WHEN 'JP' THEN 3
-                      WHEN 'GL' THEN 2
-                      WHEN 'EN' THEN 2
-                      WHEN 'TW' THEN 1
-                      ELSE 0
-                    END
-          )
-        ORDER BY
-          CASE UPPER(ec.server)
-            WHEN 'JP' THEN 3
-            WHEN 'GL' THEN 2
-            WHEN 'EN' THEN 2
-            WHEN 'TW' THEN 1
-            ELSE 0
-          END DESC,
-          ec.extracted_at ASC
-        """,
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
-
-
-def get_codes_needing_publish(limit: int = 0) -> list:
-    """
-    Alias for get_unpublished_codes(). Returns extracted codes that have not
-    yet been published (published=0 and not expired).
-
-    When limit > 0, caps the result to at most `limit` rows.
-    Used by the pipeline resume path (spec §11 P4) to recover codes that were
-    extracted but whose publisher step was interrupted.
-
-    t_2b0f061a: also excludes rows where ``publish_state != 'new'`` (the
-    same exclusion as ``get_unpublished_codes``). The resume Layer 3 path
-    in ``_recover_incomplete_posts`` is therefore guaranteed to skip
-    baseline-suppressed rows even if a previous cycle crashed mid-publish
-    and left them with ``published=0``.
+    Rules:
+      * ``published = 0`` and ``publish_state = 'new'`` (excludes published,
+        expired ``-1``, and ``baseline_suppressed`` rows).
+      * ``expiry_parsed IS NULL`` or ``datetime(expiry_parsed) > datetime('now')``
+        (``datetime(...)`` normalizes both legacy ISO ``T...+00:00`` rows and
+        new ``YYYY-MM-DD HH:MM:SS`` rows to UTC before comparison).
+      * ``UPPER(ec.server) IN ('TW', 'JP', 'GL', 'EN')`` — never publish UNKNOWN.
+      * NO cross-server code suppression: TW, JP, and GL are distinct game
+        servers; a shared code like ``1999GIFT`` or ``TOGETHER`` valid on
+        multiple servers belongs under each server's section.
+      * Joins ``raw_posts`` to expose ``post_url``, ``platform``, and ``account``
+        so the formatter resolves ``Sources:`` labels directly without guessing.
+      * Ordered canonically: TW -> JP -> GL, oldest first within each server.
     """
     conn = get_connection()
     query = """
-        SELECT ec.*, rp.url as post_url
+        SELECT ec.*,
+               rp.url AS post_url,
+               rp.platform AS platform,
+               rp.account AS account
         FROM extracted_codes ec
         JOIN raw_posts rp ON rp.id = ec.post_id
         WHERE ec.published = 0
-          AND (ec.expiry_parsed IS NULL OR ec.expiry_parsed > datetime('now'))
+          AND (ec.expiry_parsed IS NULL OR datetime(ec.expiry_parsed) > datetime('now'))
           AND (ec.publish_state IS NULL OR ec.publish_state = 'new')
-          AND NOT EXISTS (
-              SELECT 1 FROM extracted_codes higher
-              WHERE higher.code = ec.code
-                AND CASE UPPER(higher.server)
-                      WHEN 'JP' THEN 3
-                      WHEN 'GL' THEN 2
-                      WHEN 'EN' THEN 2
-                      WHEN 'TW' THEN 1
-                      ELSE 0
-                    END > CASE UPPER(ec.server)
-                      WHEN 'JP' THEN 3
-                      WHEN 'GL' THEN 2
-                      WHEN 'EN' THEN 2
-                      WHEN 'TW' THEN 1
-                      ELSE 0
-                    END
-          )
+          AND UPPER(ec.server) IN ('TW', 'JP', 'GL', 'EN')
         ORDER BY
           CASE UPPER(ec.server)
-            WHEN 'JP' THEN 3
-            WHEN 'GL' THEN 2
-            WHEN 'EN' THEN 2
             WHEN 'TW' THEN 1
-            ELSE 0
-          END DESC,
-          ec.extracted_at ASC
+            WHEN 'JP' THEN 2
+            WHEN 'GL' THEN 3
+            WHEN 'EN' THEN 3
+            ELSE 4
+          END ASC,
+          ec.extracted_at ASC,
+          ec.id ASC
     """
     if limit > 0:
-        query += f" LIMIT {limit}"
+        query += f" LIMIT {int(limit)}"
     rows = conn.execute(query).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
 
-def get_cold_start_health_sample(limit: int = 0) -> list:
-    """
-    Sample rows from ``extracted_codes`` for the cold-start health check post.
+def get_unpublished_codes() -> list:
+    """Return all codes currently eligible for publishing."""
+    return _unpublished_codes_query(limit=0)
 
-    t_bcb75587: this is the dedicated feed for the cold-start
-    ``[Health Check OK]`` post. It is intentionally NOT the publish
-    queue — see the contract below for the differences.
 
-    t_7c3c24b1 B2 (cold-start health check 範例標示, queue safety
-    half) and t_4a3ba0e4 docstring fix: the sample must NOT pick
-    a row that the publish queue would still surface as a fresh,
-    publishable code. A row with ``published=0`` AND
-    ``publish_state='new'`` (the default value) is by definition
-    "still in the publish queue" — using such a row as the
-    health-check sample would put a real publishable code into
-    the post text alongside the ``[Health Check OK]`` marker,
-    and a downstream consumer scanning for the marker would
-    silently consume a code that the bot intended to publish.
-    To keep the two paths independent, the WHERE clause selects
-    ONLY rows the publish queue has already released
-    (``published != 0`` or ``publish_state != 'new'``) —
-    publishable rows (``published=0`` AND
-    ``publish_state='new'``) are **never** returned as a
-    health-check sample, regardless of whether the preferred
-    set is empty. When no preferred row exists (a brand-new
-    DB, or one whose only rows are still publishable), this
-    function returns ``[]`` and the caller
-    (:func:`_find_real_cold_start_health_entry`) yields ``None``
-    so :func:`_format_cold_start_health_status_post` takes over
-    — the publishable row is left in the publish queue
-    untouched and will go through the normal Step 7 path next
-    cycle.
-
-    Contract (per t_bcb75587 acceptance criteria + t_7c3c24b1
-    safety update, t_4a3ba0e4 docstring contract clarification):
-
-      * Reads ``extracted_codes`` directly, joined with ``raw_posts`` to
-        surface ``post_url`` (so the formatter can render a
-        ``🔗 Source: ...`` line the same way it does for a real
-        publish). No other table is consulted.
-
-      * **Eligible rows**: only those the publish queue has already
-        released or that were explicitly tagged as
-        non-publishable. Concretely, the WHERE clause restricts
-        to ``published != 0`` OR ``publish_state != 'new'``. This
-        keeps the health check sample disjoint from the
-        publish queue — a code shown in the health check post
-        cannot also slip into a normal Step 7 post.
-
-      * **No publishable fallback**: publishable rows
-        (``published=0`` AND ``publish_state='new'``) are
-        permanently excluded from the sample. When no eligible
-        row is found (a brand-new DB with no rows yet, a DB
-        whose only rows are still publishable, or only expired
-        rows remain), this function returns ``[]``. The
-        status path (:func:`_format_cold_start_health_status_post`)
-        is the single escape hatch for the cold-start post:
-        the caller in
-        :func:`_find_real_cold_start_health_entry` still applies
-        ``_is_likely_redeem_code`` and defers to the status
-        path when the sample list is empty. There is **no**
-        "return publishable rows anyway" or "fall back to
-        publishable rows when nothing else exists" branch —
-        do not reintroduce one in future edits.
-
-      * Expiry filter is still applied
-        (``expiry_parsed IS NULL OR expiry_parsed > datetime('now')``)
-        so the sample looks live — the formatter would otherwise
-        format a clearly-stale "Code: X" line.
-
-      * **No cross-server dedup** (``NOT EXISTS`` filter from
-        ``get_codes_needing_publish`` is omitted). The publish
-        queue dedups so each unique code appears at most once
-        per server priority ladder. The health check sample
-        just needs *any* real row to render; two rows for the
-        same code on different servers are both real and both
-        usable as a sample.
-
-      * Ordering is stable: server priority DESC, then
-        ``extracted_at`` ASC, then ``id`` ASC. The ``id`` tiebreaker
-        is the dedup key for rows that share a server and an
-        ``extracted_at`` second (which happens in batch inserts).
-
-    The health check is purely a system-test / example post;
-    it does not consume the publish queue, does not mark any
-    row as published, and never causes a normal code drop to
-    be silently redirected into the operator feed.
-
-    Args:
-        limit: when > 0, caps the result to at most ``limit`` rows.
-            The caller (``_find_real_cold_start_health_entry``) only
-            needs the first row that passes
-            ``_is_likely_redeem_code``, so a small limit is enough;
-            the default (0 = unlimited) preserves the same shape
-            as ``get_codes_needing_publish`` for test symmetry.
-
-    Returns:
-        list[dict] of ``extracted_codes`` columns plus ``post_url``
-        from ``raw_posts``. Empty list when the table is empty or
-        every row is expired.
-
-    See also:
-        ``get_codes_needing_publish`` — the publish queue, which
-        DOES filter on ``publish_state='new'`` and ``published=0``
-        and applies the cross-server dedup. The two helpers are
-        intentionally separate; the health check must never
-        accidentally consume the publish queue, and the publish
-        queue must never accidentally surface a suppressed row.
-    """
-    conn = get_connection()
-    # t_7c3c24b1 B2: the sample must NOT pick a row that the
-    # publish queue would still surface as a fresh, publishable
-    # code. A row with ``published=0`` AND
-    # ``publish_state='new'`` (the default) is by definition
-    # "still in the publish queue" — using such a row as the
-    # health-check sample would put a real publishable code
-    # into the post text alongside the ``[Health Check OK]``
-    # marker. Per the W2 contract, the sample's WHERE clause
-    # excludes publishable rows entirely. When the preferred
-    # set is empty (a brand-new DB, or one with only
-    # publishable rows), the function returns ``[]`` so the
-    # status path takes over — the publishable row stays in
-    # the publish queue and will go through the normal
-    # Step 7 path next cycle.
-    preferred_query = """
-        SELECT ec.*, rp.url as post_url
-        FROM extracted_codes ec
-        JOIN raw_posts rp ON rp.id = ec.post_id
-        WHERE (ec.expiry_parsed IS NULL
-               OR ec.expiry_parsed > datetime('now'))
-          AND (ec.published != 0
-               OR (ec.publish_state IS NOT NULL
-                   AND ec.publish_state != 'new'))
-        ORDER BY
-          CASE UPPER(ec.server)
-            WHEN 'JP' THEN 3
-            WHEN 'GL' THEN 2
-            WHEN 'EN' THEN 2
-            WHEN 'TW' THEN 1
-            ELSE 0
-          END DESC,
-          ec.extracted_at ASC,
-          ec.id ASC
-    """
-    rows = conn.execute(preferred_query).fetchall()
-    if limit > 0:
-        rows = rows[:limit]
-    conn.close()
-    return [dict(r) for r in rows]
+def get_codes_needing_publish(limit: int = 0) -> list:
+    """Return codes needing publish, optionally capped to ``limit`` rows."""
+    return _unpublished_codes_query(limit=limit)
 
 
 def count_baseline_suppressed_codes() -> int:
@@ -1946,7 +1549,7 @@ def mark_expired_codes():
         UPDATE extracted_codes
         SET published = -1
         WHERE expiry_parsed IS NOT NULL
-          AND expiry_parsed < datetime('now')
+          AND datetime(expiry_parsed) <= datetime('now')
           AND published = 0
         """,
     )
@@ -2046,80 +1649,6 @@ def record_publish_attempt(
     assert row_id is not None, "cursor.lastrowid should not be None after successful INSERT"
     conn.close()
     return row_id
-
-
-def count_publish_attempts_for_code(code_id: int) -> int:
-    """
-    Return the number of ``publish_attempts`` rows for a given ``code_id``.
-
-    Per t_a85e74af W1: this counter is used by the cold-start
-    health check ONLY as the "did the publisher insert a new row
-    on this call" guard. The caller snapshots the count before
-    invoking the publisher and re-reads it after; ``after >
-    before`` proves a new row was inserted for this call. It is
-    NOT the unified success signal — the live publisher also
-    writes rows for failures (status='atproto_error' /
-    'rate_limited' / 'network_error' / unexpected response),
-    each with an empty provider_post_id, so a delta > 0 by
-    itself cannot tell success from failure. The real success
-    check still lives in
-    ``latest_publish_attempt_for_code``'s status /
-    provider_post_id validation, applied to the new row.
-
-    This is a thin COUNT(*) wrapper, but isolating it here keeps
-    the SQL out of main.py and lets tests patch it if they need
-    to simulate "publisher ran but wrote nothing" (the failure
-    branch of the cold-start health check).
-    """
-    conn = get_connection()
-    (count,) = conn.execute(
-        "SELECT COUNT(*) FROM publish_attempts WHERE code_id = ?",
-        (code_id,),
-    ).fetchone()
-    conn.close()
-    return int(count or 0)
-
-
-def latest_publish_attempt_for_code(code_id: int) -> dict | None:
-    """
-    Return the most recent ``publish_attempts`` row for a given ``code_id``.
-
-    Per t_c1b02796 B1: the cold-start health check can no longer
-    rely on a row-count delta alone — the live publisher records
-    rows for failures too (``status='atproto_error'`` /
-    ``'rate_limited'`` / ``'network_error'`` / ``'atproto_error'`` on
-    unexpected response) with no ``provider_post_id``. Treating
-    "any new row" as success would silently mark a failed live post
-    as ``[Health Check OK]``, which is the exact bug the B1 audit
-    flagged.
-
-    This helper returns the most recent row (or ``None`` if the code
-    has never been attempted) so the caller can inspect
-    ``status`` / ``dry_run`` / ``provider_post_id`` and decide
-    whether the attempt was a real success:
-
-      - dry-run:     ``status == 'dry_run'`` ⇒ OK
-      - live:        ``status == 'success'`` AND non-empty
-                      ``provider_post_id`` ⇒ OK
-      - any other status (atproto_error / rate_limited / network_error
-        / unexpected response): the live publisher reached the
-        network or the AT Protocol client and recorded the failure;
-        the cold-start health check must NOT flip its persisted
-        flag in this case.
-
-    Ordering by ``id DESC`` matches the publisher's write order
-    (the publisher appends one row per attempt; SQLite AUTOINCREMENT
-    is monotonic per row insertion, so the highest id is the most
-    recent attempt for that code_id).
-    """
-    conn = get_connection()
-    row = conn.execute(
-        "SELECT * FROM publish_attempts WHERE code_id = ? "
-        "ORDER BY id DESC LIMIT 1",
-        (code_id,),
-    ).fetchone()
-    conn.close()
-    return dict(row) if row is not None else None
 
 
 # ── pipeline_checkpoints ────────────────────────────────────────────────────────
@@ -2231,6 +1760,8 @@ def upsert_raw_post(
     has_image: bool = False,
     url: str | None = None,
     raw_json: str | None = None,
+    baseline_suppressed_reason: str | None = None,
+    ingested_run_id: int | None = None,
 ) -> dict:
     """Insert a raw post; return {'inserted': bool, 'duplicate': bool}.
 
@@ -2269,11 +1800,13 @@ def upsert_raw_post(
             """
             INSERT OR IGNORE INTO raw_posts
                 (id, server, account, platform, text, created_at,
-                 is_retweet, has_image, url, raw_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 is_retweet, has_image, url, raw_json,
+                 baseline_suppressed_reason, ingested_run_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (post_id, server, account, platform, text, created_at,
-             int(is_retweet), int(has_image), url, raw_json),
+             int(is_retweet), int(has_image), url, raw_json,
+             baseline_suppressed_reason, ingested_run_id),
         )
         conn.commit()
         inserted = cur.rowcount > 0

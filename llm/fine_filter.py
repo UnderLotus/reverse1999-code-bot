@@ -25,11 +25,8 @@ from llm.batching import make_batches
 from llm.prompts import (
     BAHAMUT_SYSTEM_PROMPT,
     FACEBOOK_TW_SYSTEM_PROMPT,
-    FANDOM_GL_SYSTEM_PROMPT,
-    POCKETTACTICS_GL_SYSTEM_PROMPT,
+    REDDIT_GL_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
-    TWITTER_GL_SYSTEM_PROMPT,
-    TWITTER_JP_SYSTEM_PROMPT,
     WIKIRU_JP_SYSTEM_PROMPT,
     build_prompt,
     select_system_prompt,
@@ -41,13 +38,10 @@ __all__ = [
     "LLMFineFilter",
     "build_prompt",
     "SYSTEM_PROMPT",
-    "TWITTER_GL_SYSTEM_PROMPT",
-    "TWITTER_JP_SYSTEM_PROMPT",
     "BAHAMUT_SYSTEM_PROMPT",
     "FACEBOOK_TW_SYSTEM_PROMPT",
     "WIKIRU_JP_SYSTEM_PROMPT",
-    "FANDOM_GL_SYSTEM_PROMPT",
-    "POCKETTACTICS_GL_SYSTEM_PROMPT",
+    "REDDIT_GL_SYSTEM_PROMPT",
 ]  # end of __all__
 
 

@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS raw_posts (
     is_retweet BOOLEAN DEFAULT 0,
     has_image BOOLEAN DEFAULT 0,
     url TEXT,
-    raw_json TEXT                         -- full API response for debugging
+    raw_json TEXT,                        -- full API response for debugging
+    baseline_suppressed_reason TEXT NULL, -- NULL=legacy/unclassified, ''=explicit non-baseline, non-empty=baseline reason
+    ingested_run_id INTEGER NULL          -- pipeline_runs.id that originally ingested this raw post
 );
 
 CREATE TABLE IF NOT EXISTS coarse_filter_results (
@@ -89,15 +91,6 @@ CREATE INDEX IF NOT EXISTS idx_raw_posts_server_created ON raw_posts(server, cre
 CREATE INDEX IF NOT EXISTS idx_extracted_published ON extracted_codes(published, extracted_at);
 
 -- ── publish_attempts ──────────────────────────────────────────────────────────
--- ``code_id`` is NOT NULL and references ``extracted_codes(id)``. The
--- cold-start health check status path (used when ``extracted_codes`` has
--- no real sample) deliberately does NOT write to this table (see
--- ``publisher/bluesky_bot.py::publish_health_check_status``) — the
--- no-synthetic-code contract forbids inserting a sentinel row with a
--- fabricated code_id, and the status stamp is intentionally an
--- audit-light path whose ground truth is the AT Protocol response or
--- the boolean return of the dry-run. ``code_id`` therefore stays NOT
--- NULL because no production path inserts NULL.
 CREATE TABLE IF NOT EXISTS publish_attempts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     code_id INTEGER NOT NULL REFERENCES extracted_codes(id),
@@ -166,10 +159,8 @@ CREATE TABLE IF NOT EXISTS llm_post_completions (
 CREATE INDEX IF NOT EXISTS idx_llm_completions_completed_at
     ON llm_post_completions(completed_at);
 
--- ── App-level key/value settings (t_f8b16b11 F3) ─────────────────────────────
--- Used for one-shot operator-facing markers (e.g. "first-run health check
--- has been published") that must survive container restarts but are not
--- domain data.
+-- ── App-level key/value settings ──────────────────────────────────────────────
+-- Persists lightweight runtime flags/metadata across container restarts.
 CREATE TABLE IF NOT EXISTS app_settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL,

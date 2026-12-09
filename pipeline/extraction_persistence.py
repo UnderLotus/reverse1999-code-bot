@@ -16,7 +16,6 @@ ownership, winner identity, and cold-start suppression.
 """
 
 import logging
-import sys
 from dataclasses import dataclass, field
 
 from collectors.reconcile_same_cycle import (
@@ -25,35 +24,9 @@ from collectors.reconcile_same_cycle import (
     reconcile_same_cycle_observations,
 )
 from collectors.source_authority import authority_for_platform
+from storage import db
 
 logger = logging.getLogger("main")
-
-
-def _db():
-    """Resolve the storage.db module lazily.
-
-    Some tests pin ``sys.modules["storage"]`` / ``sys.modules["storage.db"]``
-    to the real module (or a fake) at runtime. A module-level
-    ``from storage import db`` would bind whatever object existed at
-    import time and silently miss those pins; resolving through
-    ``sys.modules`` on every call honours the runtime wiring.
-
-    If the package has not been imported yet (module used standalone),
-    fall back to a real import so the module works independently of
-    call-site import order.
-    """
-    import importlib
-
-    package = sys.modules.get("storage")
-    if package is None:
-        return importlib.import_module("storage.db")
-    db = getattr(package, "db", None)
-    if db is not None:
-        return db
-    pinned = sys.modules.get("storage.db")
-    if pinned is not None:
-        return pinned
-    return importlib.import_module("storage.db")
 
 
 # ── t_a212d9d6 Fix #2 + #1: build trusted raw-post context lookup ─────────
@@ -116,7 +89,7 @@ def build_post_context_lookup(
         if pid and (pid not in out or not out[pid].get("source_url"))
     ]
     if missing:
-        rows = _db().get_raw_posts_by_ids(missing)
+        rows = db.get_raw_posts_by_ids(missing)
         for row in rows:
             platform = row.get("platform", "") or ""
             out[row["id"]] = {
@@ -231,6 +204,23 @@ def persist_extractions(
         if observations else []
     )
 
+    # Track all observing post_ids per (code, server) identity in this cycle.
+    # A canonical code is baseline-suppressed ONLY when *every* observation of
+    # that (code, server) in this cycle comes from a cold-start baseline post.
+    # If a higher-authority cold-start source (e.g. first Reddit snapshot) and
+    # a steady-state source (e.g. Bahamut) observe the same new code in the
+    # same cycle, the higher-authority source still owns canonical metadata and
+    # provenance stays intact, but the code must remain publishable ('new').
+    bucket_post_ids: dict[tuple[str, str], list[str]] = {}
+    for obs in observations:
+        key = (
+            normalize_code(obs.get("code") or ""),
+            normalize_server(obs.get("server") or ""),
+        )
+        obs_pid = obs.get("post_id", "")
+        if key[0] and key[1] and obs_pid:
+            bucket_post_ids.setdefault(key, []).append(obs_pid)
+
     # 5. Canonical winner inserts.
     for winner in cycle_winners:
         code_str = winner.get("code", "")
@@ -252,13 +242,29 @@ def persist_extractions(
         item_source_url = str(
             post_context.get(winner_post_id, {}).get("source_url") or ""
         )
-        suppressed_reason = cold_start_suppression.get(winner_post_id)
+        winner_key = (
+            normalize_code(code_str),
+            normalize_server(winner.get("server", "") or ""),
+        )
+        observing_pids = bucket_post_ids.get(winner_key) or (
+            [winner_post_id] if winner_post_id else []
+        )
+        non_baseline_pids = [
+            pid for pid in observing_pids if pid not in cold_start_suppression
+        ]
+        if observing_pids and not non_baseline_pids:
+            suppressed_reason = (
+                cold_start_suppression.get(winner_post_id)
+                or cold_start_suppression[observing_pids[0]]
+            )
+        else:
+            suppressed_reason = None
         # Build the canonical insert kwargs. The
         # ``insert_extracted_code_with_provenance`` helper
         # returns ``{"inserted": bool, "provenance_recorded":
         # bool, "code_id": int}`` so the caller can distinguish
         # a fresh canonical row from a provenance-only update.
-        insert_outcome = _db().insert_extracted_code_with_provenance(
+        insert_outcome = db.insert_extracted_code_with_provenance(
             post_id=winner_post_id,
             code=code_str,
             server=winner.get("server", "UNKNOWN"),
@@ -274,6 +280,19 @@ def persist_extractions(
             ),
             publish_suppressed_reason=suppressed_reason,
         )
+        if not insert_outcome["inserted"] and insert_outcome.get("code_id") and non_baseline_pids:
+            promote_fn = getattr(db, "promote_same_cycle_baseline_suppression", None)
+            if callable(promote_fn):
+                for obs_pid in non_baseline_pids:
+                    if promote_fn(int(insert_outcome["code_id"]), obs_pid):
+                        logger.info(
+                            "  Promoted same-cycle baseline_suppressed code %s [%s] "
+                            "to publish_state='new' via non-baseline retry post=%s",
+                            code_str,
+                            winner.get("server"),
+                            obs_pid,
+                        )
+                        break
         if insert_outcome["inserted"]:
             result.inserted += 1
             if suppressed_reason is not None:
@@ -370,7 +389,7 @@ def persist_extractions(
         # insert path above (winner IS the first observation
         # for that bucket in this cycle, or a prior cycle).
         # The loser just adds a provenance row.
-        code_id = _db().get_code_id_by_canonical_identity(code_n, server_n)
+        code_id = db.get_code_id_by_canonical_identity(code_n, server_n)
         if code_id is None:
             # No canonical row exists — this can only happen
             # if the winner insert silently failed. Skip
@@ -383,7 +402,7 @@ def persist_extractions(
             or post_context.get(obs_post_id, {}).get("source_authority")
             or authority_for_platform("")
         )
-        recorded = _db().record_code_provenance(
+        recorded = db.record_code_provenance(
             code_id,
             source_authority=obs_authority,
             post_id=obs_post_id,
