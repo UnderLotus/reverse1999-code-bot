@@ -1,46 +1,24 @@
-# ── Python build / cache artifacts ────────────────────────────────────────────
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-*.so
-.Python
+# Go build artifacts
+/r1999bot
+*.exe
+*.test
+*.out
 
-# ── Test / type-check / lint caches ───────────────────────────────────────────
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.pyright_cache/
-.hypothesis/
-.tox/
-.nox/
-.coverage
-.coverage.*
-coverage.xml
-htmlcov/
-.cache/
-
-# ── Virtual environments ──────────────────────────────────────────────────────
-.venv/
-venv/
-env/
-.python-version
-
-# ── Local configuration and secrets ──────────────────────────────────────────
-# Real .env files (and any variants) must NEVER be committed. The example
-# file is un-ignored explicitly so deployers can see the placeholder list.
+# Local configuration and secrets
 .env
 .env.*
 !.env.example
 
-# ── Runtime data (SQLite, FetchRSS cache, fetched dumps) ─────────────────────
+# Runtime data (SQLite)
 /data/
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
 *.sqlite-journal
 
-# ── Logs / temporary files / backups ─────────────────────────────────────────
+# Logs / temporary files / backups
 *.log
 *.log.*
 *.tmp
@@ -50,11 +28,11 @@ tmp/
 *.old
 backups/
 
-# ── Local coding-agent artifacts ─────────────────────────────────────────────
+# Local coding-agent artifacts
 .commandcode/
 .pi/
 
-# ── Editor / OS swap and metadata ────────────────────────────────────────────
+# Editor / OS swap and metadata
 *.swp
 *.swo
 *~

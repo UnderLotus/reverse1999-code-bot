@@ -14,7 +14,7 @@ Sources (4-source topology)
   ├─ JP: Wikiru JP + Bahamut fixed thread
   └─ GL: Reddit (r/Reverse1999Codes via Arctic Shift JSON API) + Bahamut fixed thread
         ↓
-Normalization → Coarse filter → Source-batched LLM extraction
+Normalization → Source-batched LLM extraction (OpenAI-compatible)
         ↓
 SQLite dedup (authority-ranked provenance), expiry parsing & resume state
         ↓
@@ -27,16 +27,13 @@ Unified Step 7 publish planner → Bluesky formatter & publisher
 
 ## Quick start
 
-Requires Python 3.12+.
+Requires Go 1.26+ (pure-Go SQLite, no CGO required).
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
 cp .env.example .env
 # Load .env into your shell / supervisor, then verify offline:
-python -m pytest -q
-PUBLISH_DRY_RUN=true python main.py
+go test -race ./...
+PUBLISH_DRY_RUN=true go run ./cmd/r1999bot
 ```
 
 The bot reads process environment variables directly (it does not auto-load `.env`). Keep `PUBLISH_DRY_RUN=true` until you have verified logs, SQLite rows, and formatted output.
@@ -80,21 +77,23 @@ For Synology DSM Compose deployment, see [`docs/deploy-synology-dsm.md`](docs/de
 ## Testing
 
 ```bash
-python -m pytest -q                                       # offline suite (default)
-python -m pytest tests/test_integration.py -m integration -v  # live LLM (opt-in)
+go test -race -count=1 ./...
+go vet ./...
 ```
 
 ## Repository map
 
 | Path | Role |
 | --- | --- |
-| `main.py`, `main_policy.py`, `config.py` | Orchestrator, health/checkpoint policy, env config |
-| `collectors/` | Facebook, Bahamut, Wikiru JP, Reddit GL collectors, authority & source labels |
-| `filters/`, `llm/` | Coarse filter, source-aware prompts, OpenAI-compatible extraction |
-| `pipeline/` | Extraction persistence & unified Step 7 publish planner |
-| `publisher/` | Bluesky compact formatter & rate-limited publisher |
-| `storage/` | SQLite schema, migrations, expiry parsing, checkpoints |
-| `docs/` | Deployment guide, release process, architecture decisions |
+| `cmd/r1999bot/` | Main entrypoint, scheduler loop, graceful shutdown |
+| `internal/config/` | Environment loading and validation |
+| `internal/domain/` | Domain types, source authority, short labels, health policy, same-cycle reconciliation |
+| `internal/collector/` | Facebook, Bahamut, Wikiru JP, Reddit GL collectors and shared Jina/HTTP helpers |
+| `internal/llm/` | Source-aware prompts, lossless chunking/batching, OpenAI-compatible HTTP client |
+| `internal/bluesky/` | 300-grapheme formatter, publish planner, UTF-8 facets, ATProto HTTP publisher |
+| `internal/store/` | SQLite schema (compatible with v2 DB), transactions, expiry parser, checkpoints |
+| `internal/pipeline/` | Extraction persistence, cold-start promotion, main cycle orchestrator |
+| `docs/` | Deployment guide and architecture decisions |
 
 ## License
 

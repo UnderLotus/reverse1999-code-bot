@@ -14,7 +14,7 @@
   ├─ 日服 JP：Wikiru JP ＋ 巴哈姆特集中串
   └─ 國際服 GL：Reddit (r/Reverse1999Codes via Arctic Shift JSON API) ＋ 巴哈姆特集中串
         ↓
-正規化 → 粗篩 → 依來源分批的 LLM 抽取
+正規化 → 依來源分批的 LLM 抽取（OpenAI-compatible）
         ↓
 SQLite 去重（依權威層級記錄 provenance）、過期解析與 resume 狀態
         ↓
@@ -27,16 +27,13 @@ SQLite 去重（依權威層級記錄 provenance）、過期解析與 resume 狀
 
 ## 快速開始
 
-需要 Python 3.12+。
+需要 Go 1.26+（純 Go SQLite，免 CGO）。
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
 cp .env.example .env
 # 啟動前由 shell / Docker / supervisor 載入環境變數
-python -m pytest -q
-PUBLISH_DRY_RUN=true python main.py
+go test -race ./...
+PUBLISH_DRY_RUN=true go run ./cmd/r1999bot
 ```
 
 程式只讀取 process environment variables（不會自動讀 `.env`）。初次上線建議先以 `PUBLISH_DRY_RUN=true` 確認 log、資料庫與貼文格式無誤再開啟正式發布。
@@ -80,21 +77,23 @@ Synology DSM Compose 部署見 [`docs/deploy-synology-dsm.md`](docs/deploy-synol
 ## 測試指令
 
 ```bash
-python -m pytest -q                                           # 離線測試（預設）
-python -m pytest tests/test_integration.py -m integration -v  # 真實 LLM 整合測試（選用）
+go test -race -count=1 ./...
+go vet ./...
 ```
 
 ## 目錄結構
 
 | Path | 說明 |
 | --- | --- |
-| `main.py`, `main_policy.py`, `config.py` | 主排程、健康與 checkpoint 策略、環境變數設定 |
-| `collectors/` | Facebook、巴哈姆特、Wikiru JP、Reddit GL 採集器、來源權威與短標籤 |
-| `filters/`, `llm/` | 多語粗篩、來源專屬 prompt、OpenAI-compatible 抽取 |
-| `pipeline/` | 抽取持久化與統一 Step 7 publish planner |
-| `publisher/` | Bluesky 精簡排版與限流發布 |
-| `storage/` | SQLite schema、自動遷移、過期解析、checkpoint |
-| `docs/` | 部署指南、發版流程與架構決策紀錄 |
+| `cmd/r1999bot/` | 主進入點、排程迴圈與 graceful shutdown |
+| `internal/config/` | 環境變數載入與驗證 |
+| `internal/domain/` | 核心領域模型、來源權威、短標籤、健康與同輪仲裁規則 |
+| `internal/collector/` | Facebook、巴哈姆特、Wikiru JP、Reddit GL 採集器與共用 Jina/HTTP 工具 |
+| `internal/llm/` | 來源專屬 prompt、無損切塊分批、OpenAI-compatible client |
+| `internal/bluesky/` | 300-grapheme 精簡排版、publish planner、UTF-8 facets 與 ATProto 發布器 |
+| `internal/store/` | SQLite schema（相容既有 v2 DB）、交易封裝、過期解析、checkpoints |
+| `internal/pipeline/` | 抽取持久化、cold-start promotion 與主流程編排 |
+| `docs/` | 部署指南與架構決策紀錄 |
 
 ## License
 

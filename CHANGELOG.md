@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+## v3.0.0 — 2026-12-30
+
+### English
+
+#### Changed
+
+- Rewrote the entire bot in Go (`cmd/r1999bot`, `internal/*`) with pure-Go SQLite (`modernc.org/sqlite`, no CGO required) and a static `scratch` Docker image (~15 MB).
+- Preserved all v2 runtime invariants: 4-source topology, source-authority and provenance reconciliation, 3-state cold-start baseline suppression with same-cycle promotion, expiry parsing, and 300-grapheme Bluesky publishing.
+- Pre-warmed the Go dependency cache layer in `Dockerfile` before copying application source to speed up rebuilds.
+
+#### Fixed
+
+- Stopped HTTP redirect loops immediately (self-redirects and chains exceeding 10 redirects) without retrying.
+
+#### Removed
+
+- Removed the Python runtime, helper scripts, pytest/ruff configuration, and `release_identity.json` (version, commit, and build timestamp are now injected via Go `-ldflags` in `Dockerfile`).
+
+#### Upgrade notes
+
+- Existing v2 `r1999_codes.db` SQLite databases and checkpoints work directly with the Go binary; back up `data/r1999_codes.db` before upgrading.
+
+### 繁體中文
+
+#### 變更
+
+- 將整個機器人改寫為 Go（`cmd/r1999bot`、`internal/*`），使用純 Go SQLite（`modernc.org/sqlite`，不需 CGO）並打包為靜態 `scratch` Docker 映像（約 15 MB）。
+- 完整保留 v2 核心行為：4 來源拓樸、來源權威排序與 provenance 記錄、三態冷啟動 baseline 抑制與同輪升級、期限解析，以及 300 grapheme Bluesky 發布流程。
+- 在 `Dockerfile` 複製程式碼前預先建立 Go 相依套件快取層，加速後續重建。
+
+#### 修正
+
+- HTTP 轉址遇到自我重導向或超過 10 跳時立即中止，不再重試。
+
+#### 移除
+
+- 移除 Python 執行程式、輔助腳本、pytest/ruff 設定與 `release_identity.json`（版本、commit 與建置時間改由 `Dockerfile` 的 Go `-ldflags` 注入）。
+
+#### 升級說明
+
+- 既有 v2 `r1999_codes.db` SQLite 資料庫與 checkpoint 可直接相容；升級前建議先備份 `data/r1999_codes.db`。
+
 ## v2.0.0 — 2026-12-09
 
 ### English
