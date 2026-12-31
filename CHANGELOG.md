@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v3.0.2 — 2026-12-31
+
+### English
+
+#### Added
+
+- Added optional `LLM_PRIMARY_REASONING_EFFORT` and `LLM_FALLBACK_REASONING_EFFORT` settings (`none`, `minimal`, `low`, `medium`, `high`) to control thinking/reasoning per endpoint (`reasoning` on OpenRouter, standard `reasoning_effort` on OpenAI-compatible endpoints) and raised capability probe `max_tokens` for reasoning-enabled endpoints so startup probes do not truncate to empty content.
+
+### 繁體中文
+
+#### 新增
+
+- 新增選用環境變數 `LLM_PRIMARY_REASONING_EFFORT` 與 `LLM_FALLBACK_REASONING_EFFORT`（支援 `none`、`minimal`、`low`、`medium`、`high`），可分別控制主／備援模型的思考強度（OpenRouter 端點對應 `reasoning` 物件，一般 OpenAI 相容端點送標準 `reasoning_effort`），並提高開啟思考端點的啟動探測 `max_tokens` 以避免被截成空內容。
+
 ## v3.0.1 — 2026-12-31
 
 ### English

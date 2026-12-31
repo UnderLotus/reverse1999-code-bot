@@ -46,10 +46,11 @@ type ExtractResult struct {
 }
 
 type endpoint struct {
-	label   string
-	baseURL string
-	apiKey  string
-	model   string
+	label           string
+	baseURL         string
+	apiKey          string
+	model           string
+	reasoningEffort string
 }
 
 func (e endpoint) configured() bool {
@@ -58,6 +59,13 @@ func (e endpoint) configured() bool {
 
 func (e endpoint) isOpenRouter() bool {
 	return strings.Contains(strings.ToLower(e.baseURL), "openrouter.ai") || strings.Contains(e.model, ":free")
+}
+
+func (e endpoint) probeMaxTokens() int {
+	if e.reasoningEffort == "none" || (e.reasoningEffort == "" && e.isOpenRouter()) {
+		return 16
+	}
+	return 512
 }
 
 func (e endpoint) key() string {
@@ -105,10 +113,11 @@ func NewClient(cfg *config.Config, recorder AttemptRecorder) *Client {
 			Transport: transport,
 		},
 		primary: endpoint{
-			label:   "primary",
-			baseURL: strings.TrimRight(cfg.LLMPrimaryBaseURL, "/"),
-			apiKey:  cfg.LLMPrimaryAPIKey,
-			model:   cfg.LLMPrimaryModel,
+			label:           "primary",
+			baseURL:         strings.TrimRight(cfg.LLMPrimaryBaseURL, "/"),
+			apiKey:          cfg.LLMPrimaryAPIKey,
+			model:           cfg.LLMPrimaryModel,
+			reasoningEffort: cfg.LLMPrimaryReasoningEffort,
 		},
 		limits: BatchLimits{
 			MaxInputTokens: cfg.LLMMaxInputTokens,
@@ -124,10 +133,11 @@ func NewClient(cfg *config.Config, recorder AttemptRecorder) *Client {
 	}
 	if cfg.HasFallbackLLM() {
 		c.fallback = endpoint{
-			label:   "fallback",
-			baseURL: strings.TrimRight(cfg.LLMFallbackBaseURL, "/"),
-			apiKey:  cfg.LLMFallbackAPIKey,
-			model:   cfg.LLMFallbackModel,
+			label:           "fallback",
+			baseURL:         strings.TrimRight(cfg.LLMFallbackBaseURL, "/"),
+			apiKey:          cfg.LLMFallbackAPIKey,
+			model:           cfg.LLMFallbackModel,
+			reasoningEffort: cfg.LLMFallbackReasoningEffort,
 		}
 	}
 	return c
@@ -206,7 +216,8 @@ func (c *Client) ProbeCapabilities(ctx context.Context) map[string]string {
 }
 
 func (c *Client) probeOne(ctx context.Context, ep endpoint) (formatMode, error) {
-	_, err := c.postChat(ctx, ep, "Return JSON only.", `Return {"ok":true}.`, modeJSONSchema, probeSchemaObj, 0, 16)
+	maxTokens := ep.probeMaxTokens()
+	_, err := c.postChat(ctx, ep, "Return JSON only.", `Return {"ok":true}.`, modeJSONSchema, probeSchemaObj, 0, maxTokens)
 	if err == nil {
 		return modeJSONSchema, nil
 	}
@@ -218,7 +229,7 @@ func (c *Client) probeOne(ctx context.Context, ep endpoint) (formatMode, error) 
 		return modePlain, nil
 	}
 	if isUnsupportedSchema(ae) {
-		_, err2 := c.postChat(ctx, ep, "Return JSON only.", `Return {"ok":true}.`, modeJSONObject, nil, 0, 16)
+		_, err2 := c.postChat(ctx, ep, "Return JSON only.", `Return {"ok":true}.`, modeJSONObject, nil, 0, maxTokens)
 		if err2 == nil {
 			return modeJSONObject, nil
 		}
@@ -473,8 +484,15 @@ func (c *Client) postChat(
 		payload["response_format"] = map[string]any{"type": "json_object"}
 	}
 	if ep.isOpenRouter() {
-		payload["reasoning"] = map[string]any{"enabled": false, "exclude": true}
+		switch ep.reasoningEffort {
+		case "", "none":
+			payload["reasoning"] = map[string]any{"enabled": false, "exclude": true}
+		default:
+			payload["reasoning"] = map[string]any{"effort": ep.reasoningEffort, "exclude": true}
+		}
 		payload["provider"] = map[string]any{"require_parameters": true}
+	} else if ep.reasoningEffort != "" {
+		payload["reasoning_effort"] = ep.reasoningEffort
 	}
 
 	bodyBytes, err := json.Marshal(payload)

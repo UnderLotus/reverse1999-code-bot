@@ -9,16 +9,16 @@ import (
 )
 
 const (
-	DefaultDBPath                 = "data/r1999_codes.db"
-	DefaultJinaReaderBaseURL      = "https://r.jina.ai"
-	DefaultJinaMaxBodyBytes       = 1048576
-	DefaultBahamutThreadURL       = "https://forum.gamer.com.tw/C.php?bsn=75028&snA=2034"
-	DefaultBahamutFetchProvider   = "jina_reader"
-	DefaultWikiruPageURL          = "https://reverse1999.wikiru.jp/?%E4%BA%A4%E6%8F%9B%E3%82%B3%E3%83%BC%E3%83%89"
-	DefaultRedditFeedURL          = "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=Reverse1999Codes&limit=15&sort=desc"
-	DefaultRedditUserAgent        = "r1999-code-bot/2.0 (public Reverse: 1999 code tracker)"
-	DefaultFacebookAccountLabel   = "Reverse1999_TW_Facebook"
-	DefaultBlueskyServiceURL      = "https://bsky.social"
+	DefaultDBPath               = "data/r1999_codes.db"
+	DefaultJinaReaderBaseURL    = "https://r.jina.ai"
+	DefaultJinaMaxBodyBytes     = 1048576
+	DefaultBahamutThreadURL     = "https://forum.gamer.com.tw/C.php?bsn=75028&snA=2034"
+	DefaultBahamutFetchProvider = "jina_reader"
+	DefaultWikiruPageURL        = "https://reverse1999.wikiru.jp/?%E4%BA%A4%E6%8F%9B%E3%82%B3%E3%83%BC%E3%83%89"
+	DefaultRedditFeedURL        = "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=Reverse1999Codes&limit=15&sort=desc"
+	DefaultRedditUserAgent      = "r1999-code-bot/2.0 (public Reverse: 1999 code tracker)"
+	DefaultFacebookAccountLabel = "Reverse1999_TW_Facebook"
+	DefaultBlueskyServiceURL    = "https://bsky.social"
 )
 
 type Config struct {
@@ -30,12 +30,12 @@ type Config struct {
 	WebRetryMaxAttempts int
 	WebRetryBackoff     []time.Duration
 
-	EnableBahamut             bool
-	BahamutFetchProvider      string
-	BahamutThreadURL          string
-	BahamutJinaReaderBaseURL  string
-	BahamutJinaMaxBodyBytes   int64
-	BahamutRequestTimeout     time.Duration
+	EnableBahamut            bool
+	BahamutFetchProvider     string
+	BahamutThreadURL         string
+	BahamutJinaReaderBaseURL string
+	BahamutJinaMaxBodyBytes  int64
+	BahamutRequestTimeout    time.Duration
 
 	EnableFacebook         bool
 	FacebookFeedURL        string
@@ -53,12 +53,14 @@ type Config struct {
 	RedditUserAgent      string
 	RedditRequestTimeout time.Duration
 
-	LLMPrimaryBaseURL  string
-	LLMPrimaryAPIKey   string
-	LLMPrimaryModel    string
-	LLMFallbackBaseURL string
-	LLMFallbackAPIKey  string
-	LLMFallbackModel   string
+	LLMPrimaryBaseURL          string
+	LLMPrimaryAPIKey           string
+	LLMPrimaryModel            string
+	LLMPrimaryReasoningEffort  string
+	LLMFallbackBaseURL         string
+	LLMFallbackAPIKey          string
+	LLMFallbackModel           string
+	LLMFallbackReasoningEffort string
 
 	LLMMaxInputTokens       int
 	LLMMaxOutputTokens      int
@@ -125,12 +127,14 @@ func Load() (*Config, error) {
 		RedditUserAgent:      envStr("REDDIT_USER_AGENT", DefaultRedditUserAgent),
 		RedditRequestTimeout: envSeconds("REDDIT_REQUEST_TIMEOUT_SECONDS", 30),
 
-		LLMPrimaryBaseURL:  strings.TrimSpace(os.Getenv("LLM_PRIMARY_BASE_URL")),
-		LLMPrimaryAPIKey:   strings.TrimSpace(os.Getenv("LLM_PRIMARY_API_KEY")),
-		LLMPrimaryModel:    strings.TrimSpace(os.Getenv("LLM_PRIMARY_MODEL")),
-		LLMFallbackBaseURL: strings.TrimSpace(os.Getenv("LLM_FALLBACK_BASE_URL")),
-		LLMFallbackAPIKey:  strings.TrimSpace(os.Getenv("LLM_FALLBACK_API_KEY")),
-		LLMFallbackModel:   strings.TrimSpace(os.Getenv("LLM_FALLBACK_MODEL")),
+		LLMPrimaryBaseURL:          strings.TrimSpace(os.Getenv("LLM_PRIMARY_BASE_URL")),
+		LLMPrimaryAPIKey:           strings.TrimSpace(os.Getenv("LLM_PRIMARY_API_KEY")),
+		LLMPrimaryModel:            strings.TrimSpace(os.Getenv("LLM_PRIMARY_MODEL")),
+		LLMPrimaryReasoningEffort:  strings.ToLower(strings.TrimSpace(os.Getenv("LLM_PRIMARY_REASONING_EFFORT"))),
+		LLMFallbackBaseURL:         strings.TrimSpace(os.Getenv("LLM_FALLBACK_BASE_URL")),
+		LLMFallbackAPIKey:          strings.TrimSpace(os.Getenv("LLM_FALLBACK_API_KEY")),
+		LLMFallbackModel:           strings.TrimSpace(os.Getenv("LLM_FALLBACK_MODEL")),
+		LLMFallbackReasoningEffort: strings.ToLower(strings.TrimSpace(os.Getenv("LLM_FALLBACK_REASONING_EFFORT"))),
 
 		LLMMaxInputTokens:       envInt("LLM_MAX_INPUT_TOKENS", 20000),
 		LLMMaxOutputTokens:      envInt("LLM_MAX_OUTPUT_TOKENS", 8192),
@@ -164,7 +168,22 @@ func Load() (*Config, error) {
 	if cfg.BahamutFetchProvider != "jina_reader" && cfg.BahamutFetchProvider != "desktop_html" {
 		return nil, fmt.Errorf("unsupported BAHAMUT_FETCH_PROVIDER %q (want jina_reader or desktop_html)", cfg.BahamutFetchProvider)
 	}
+	if err := validateReasoningEffort("LLM_PRIMARY_REASONING_EFFORT", cfg.LLMPrimaryReasoningEffort); err != nil {
+		return nil, err
+	}
+	if err := validateReasoningEffort("LLM_FALLBACK_REASONING_EFFORT", cfg.LLMFallbackReasoningEffort); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+func validateReasoningEffort(envName, value string) error {
+	switch value {
+	case "", "none", "minimal", "low", "medium", "high":
+		return nil
+	default:
+		return fmt.Errorf("unsupported %s %q (want none, minimal, low, medium, or high)", envName, value)
+	}
 }
 
 func (c *Config) HasPrimaryLLM() bool {
