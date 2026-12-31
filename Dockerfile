@@ -1,14 +1,17 @@
 # Multi-stage static Go build for R1999 Code Bot
 
-FROM golang:alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:alpine AS builder
 
 RUN apk add --no-cache ca-certificates && mkdir -p /out/data
 
 WORKDIR /src
 
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+
 COPY go.mod go.sum ./
 RUN go mod download && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
         modernc.org/sqlite \
         golang.org/x/net/html \
         github.com/rivo/uniseg
@@ -20,7 +23,7 @@ ARG R1999_RELEASE_VERSION=dev
 ARG R1999_GIT_COMMIT=unknown
 ARG R1999_BUILD_TIMESTAMP=unknown
 
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \
     -ldflags="-s -w -X main.version=${R1999_RELEASE_VERSION} -X main.commit=${R1999_GIT_COMMIT} -X main.buildTime=${R1999_BUILD_TIMESTAMP}" \
     -o /out/r1999bot ./cmd/r1999bot

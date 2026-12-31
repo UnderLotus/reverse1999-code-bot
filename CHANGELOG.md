@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## v3.0.1 — 2026-12-31
+
+### English
+
+#### Fixed
+
+- Extracted visible main-body (`#body`) DOM content directly from Wikiru JP HTML (with Jina HTML fallback), excluding site chrome (`#menubar`, `#footer` dynamic convert-time) and `hidden`/`display: none` collapsed archive blocks so `semantic_sha` stays stable and the LLM receives a compact single-chunk payload with active tables and recent comments intact.
+
+#### Changed
+
+- Added multi-arch (`linux/amd64`, `linux/arm64`) GitHub Actions GHCR build workflow (`.github/workflows/docker.yml`) triggered on `release` and `v*` tags, with native Buildx cross-compilation in `Dockerfile`.
+
+### 繁體中文
+
+#### 修正
+
+- Wikiru JP 採集改為優先直連抓 HTML（Jina HTML 備援）並從主文 DOM 容器（`#body`）渲染可視內容，排除側邊欄、頁尾動態載入秒數與 `hidden`/`display: none` 折疊歷史表，同時保留現行碼表與即時留言；讓 `semantic_sha` 穩定不再每輪空轉，且單次輸入縮減為單一 LLM chunk。
+
+#### 變更
+
+- 新增 GitHub Actions 多架構（`linux/amd64`、`linux/arm64`）GHCR 映像自動建置流程（`.github/workflows/docker.yml`），監聽 `release` 分支與 `v*` tag，並調整 `Dockerfile` 支援原生交叉編譯。
+
 ## v3.0.0 — 2026-12-30
 
 ### English
